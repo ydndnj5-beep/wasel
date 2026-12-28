@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -53,13 +54,13 @@ type updateManifest struct {
 // not-configured, idle, checking, up-to-date, available, downloading,
 // verifying, restarting, error.
 type updateState struct {
-	State       string `json:"state"`
-	Message     string `json:"message"`
-	Version     string `json:"version,omitempty"`
-	Notes       string `json:"notes,omitempty"`
-	Downloaded  int64  `json:"downloaded"`
-	Total       int64  `json:"total"`
-	LastCheck   int64  `json:"lastCheck,omitempty"`
+	State      string `json:"state"`
+	Message    string `json:"message"`
+	Version    string `json:"version,omitempty"`
+	Notes      string `json:"notes,omitempty"`
+	Downloaded int64  `json:"downloaded"`
+	Total      int64  `json:"total"`
+	LastCheck  int64  `json:"lastCheck,omitempty"`
 
 	manifest *updateManifest // last fetched manifest (not serialized)
 	busy     bool
@@ -524,9 +525,8 @@ func restartSelf() {
 	}
 	cmd := exec.Command(exe)
 	cmd.Env = append(os.Environ(), "WASEL_RESTARTED=1")
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Start(); err != nil {
-		fmt.Println("تعذر إعادة التشغيل تلقائيًا — اقفل البرنامج وافتحه تاني وهتلاقي النسخة الجديدة.")
+		log.Print("تعذر إعادة التشغيل تلقائيًا — اقفل البرنامج وافتحه تاني وهتلاقي النسخة الجديدة.")
 		return
 	}
 	time.Sleep(300 * time.Millisecond)
@@ -551,10 +551,10 @@ func (s *server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		if err := s.applyUpdate(); err != nil {
-			fmt.Println("التحديث ما كملش:", err)
+			log.Print("التحديث ما كملش: ", err)
 			return
 		}
-		fmt.Println("اتثبّت التحديث — إعادة تشغيل…")
+		log.Print("اتثبّت التحديث — إعادة تشغيل…")
 		restartSelf()
 	}()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

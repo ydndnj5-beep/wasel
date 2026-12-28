@@ -1,8 +1,9 @@
 // Wasel (واصل) — Windows companion.
 //
-// One self-contained binary: pairing QR + Arabic dashboard on loopback,
-// token-authenticated TLS upload endpoint on the LAN (certificate pinned
-// via the QR fingerprint), UDP discovery responder.
+// One self-contained binary: native app window (WebView2) hosting the
+// Arabic dashboard served on loopback only, token-authenticated TLS
+// upload endpoint on the LAN (certificate pinned via the QR
+// fingerprint), UDP discovery responder. No console window, no browser.
 // File data never leaves the local network.
 package main
 
@@ -30,8 +31,8 @@ import (
 )
 
 const (
-	appVersion     = "1.3.3"
-	appVersionCode = 7
+	appVersion     = "1.3.4"
+	appVersionCode = 8
 	defaultPort    = 47821 // phone-facing TLS port (in the QR code)
 	dashboardPort  = 47823 // loopback-only dashboard port
 	discoveryPort  = 47822
@@ -74,14 +75,50 @@ type server struct {
 	lastSeen  int64
 	settings  appSettings
 	update    updateState
+	quitOnce  sync.Once
+	quitCh    chan struct{}
+}
+
+// setupLogging sends logs to a file next to the settings: the Windows
+// build is a GUI-subsystem app with no console window, so stdout/stderr
+// go nowhere the user can see. Headless/test runs keep stderr too.
+func setupLogging() {
+	log.SetFlags(log.LstdFlags)
+	dir := filepath.Dir(settingsPath())
+	if err := os.MkdirAll(dir, 0o755); err == nil {
+		if f, err := os.OpenFile(filepath.Join(dir, "wasel.log"),
+			os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+			if headless() {
+				log.SetOutput(io.MultiWriter(os.Stderr, f))
+			} else {
+				log.SetOutput(f)
+			}
+			return
+		}
+	}
+}
+
+// headless is for local tests only: no app window, servers only.
+func headless() bool {
+	return os.Getenv("WASEL_HEADLESS") != "" || os.Getenv("WASEL_NO_BROWSER") != ""
+}
+
+// fatalf logs, shows a native error dialog when there is a GUI, exits.
+func fatalf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	log.Print(msg)
+	if !headless() {
+		showErrorMessage("واصل", msg)
+	}
+	os.Exit(1)
 }
 
 func main() {
-	log.SetFlags(0)
+	setupLogging()
 	home, _ := os.UserHomeDir()
 	folder := filepath.Join(home, "Downloads", "Wasel")
 	if err := os.MkdirAll(folder, 0o755); err != nil {
-		log.Fatalf("تعذر إنشاء مجلد الاستقبال: %v", err)
+		fatalf("تعذر إنشاء مجلد الاستقبال: %v", err)
 	}
 	pcName, _ := os.Hostname()
 	if pcName == "" {
@@ -94,7 +131,7 @@ func main() {
 	}
 	identity, err := loadOrCreateIdentity()
 	if err != nil {
-		log.Fatalf("تعذر تجهيز شهادة التشفير: %v", err)
+		fatalf("تعذر تجهيز شهادة التشفير: %v", err)
 	}
 	s := &server{
 		token:     settings.Token,
@@ -104,6 +141,7 @@ func main() {
 		transfers: map[string]*transferState{},
 		settings:  settings,
 		update:    updateState{State: "idle", Message: "لسه ما اتحققناش من التحديثات."},
+		quitCh:    make(chan struct{}),
 	}
 	go cleanupOldExecutable()
 
@@ -111,7 +149,7 @@ func main() {
 	// certificate fingerprint from the QR code before sending anything.
 	phoneLn, port, err := listenFirst(defaultPort)
 	if err != nil {
-		log.Fatalf("تعذر فتح منفذ الشبكة: %v", err)
+		fatalf("تعذر فتح منفذ الشبكة: %v", err)
 	}
 	s.port = port
 
@@ -120,7 +158,7 @@ func main() {
 	// certificate warning.
 	dashLn, dashPort, err := listenLoopbackFirst(dashboardPort)
 	if err != nil {
-		log.Fatalf("تعذر فتح لوحة التحكم: %v", err)
+		fatalf("تعذر فتح لوحة التحكم: %v", err)
 	}
 	s.dashPort = dashPort
 
@@ -133,6 +171,7 @@ func main() {
 	dashMux.HandleFunc("/v1/open-folder", s.loopbackOnly(s.handleOpenFolder))
 	dashMux.HandleFunc("/v1/update/check", s.loopbackOnly(s.handleUpdateCheck))
 	dashMux.HandleFunc("/v1/update/apply", s.loopbackOnly(s.handleUpdateApply))
+	dashMux.HandleFunc("/v1/quit", s.loopbackOnly(s.handleQuit))
 
 	phoneMux := http.NewServeMux()
 	phoneMux.HandleFunc("/v1/hello", s.tokenOnly(s.handleHello))
@@ -143,14 +182,8 @@ func main() {
 	go s.checkForUpdate() // non-blocking; dashboard shows the result
 
 	dashURL := fmt.Sprintf("http://127.0.0.1:%d/", dashPort)
-	fmt.Println("واصل — Wasel يعمل الآن ✅ (اتصال مشفّر TLS)")
-	fmt.Printf("لوحة التحكم: %s\n", dashURL)
-	fmt.Printf("مجلد الاستقبال: %s\n", folder)
-	fmt.Println("امسح رمز QR من تطبيق الموبايل، وبعدها اختر ملفاتك واضغط إرسال.")
-	fmt.Println("أغلق هذه النافذة لإيقاف البرنامج.")
-	if os.Getenv("WASEL_NO_BROWSER") == "" {
-		openBrowser(dashURL)
-	}
+	log.Printf("واصل %s يعمل الآن (اتصال مشفّر TLS)، لوحة التحكم المحلية %s، مجلد الاستقبال %s",
+		appVersion, dashURL, folder)
 
 	errs := make(chan error, 2)
 	go func() {
@@ -161,7 +194,33 @@ func main() {
 		phoneServer := &http.Server{Handler: phoneMux, TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){}}
 		errs <- phoneServer.Serve(tls.NewListener(phoneLn, s.tlsConfig()))
 	}()
-	log.Fatal(<-errs)
+	go func() {
+		if err := <-errs; err != nil {
+			fatalf("توقف البرنامج بسبب خطأ: %v", err)
+		}
+	}()
+
+	if headless() {
+		// Local tests only: serve until quit is requested.
+		<-s.quitCh
+		log.Print("أُغلق واصل بطلب من الواجهة.")
+		return
+	}
+	// The product surface: Wasel's own native app window. The dashboard
+	// is served on loopback internally and shown inside this window —
+	// the user is never sent to Chrome or any external browser, and
+	// there is no console window (GUI subsystem build).
+	if err := showAppWindow(dashURL, s.quitCh); err != nil {
+		// Only reachable when the WebView2 runtime is missing (rare:
+		// it ships with Windows 10/11). Keep the program usable rather
+		// than dead, and say so in the log.
+		log.Printf("تعذر فتح نافذة البرنامج (%v) — فتح اللوحة في المتصفح كحل احتياطي.", err)
+		showErrorMessage("واصل",
+			"تعذر فتح نافذة البرنامج لأن مكوّن WebView2 مش موجود على الجهاز. هنفتح لوحة واصل في المتصفح المرة دي، ويفضل تثبيت WebView2 Runtime من مايكروسوفت.")
+		openBrowser(dashURL)
+		<-s.quitCh
+	}
+	log.Print("أُغلقت نافذة واصل — إيقاف البرنامج.")
 }
 
 func newToken() string {
@@ -444,6 +503,21 @@ func (s *server) handleOpenFolder(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+// handleQuit stops the program cleanly from the app window UI (there is
+// no console to close). Closing the window itself also quits.
+func (s *server) handleQuit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	s.requestQuit()
+}
+
+func (s *server) requestQuit() {
+	s.quitOnce.Do(func() { close(s.quitCh) })
+}
+
 // --- phone endpoints (token) ----------------------------------------------
 
 func (s *server) touchPhone(r *http.Request) {
@@ -612,7 +686,7 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		t.SpeedBps = 0
 	}
 	s.mu.Unlock()
-	fmt.Printf("وصل ملف: %s (%s)\n", filepath.Base(final), humanSize(total))
+	log.Printf("وصل ملف: %s (%s)", filepath.Base(final), humanSize(total))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "name": filepath.Base(final), "size": total,
 	})

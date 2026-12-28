@@ -2,7 +2,21 @@
 
 package main
 
-import "os/exec"
+import (
+	"fmt"
+	"os"
+	"os/exec"
+)
+
+// Non-Windows builds exist only for local protocol/self-update tests;
+// they run headless and never open a window or browser in tests.
+func showAppWindow(url string, quitCh <-chan struct{}) error {
+	return fmt.Errorf("native app window is Windows-only")
+}
+
+func showErrorMessage(title, msg string) {
+	fmt.Fprintln(os.Stderr, title+": "+msg)
+}
 
 func openBrowser(url string) {
 	_ = exec.Command("xdg-open", url).Start()

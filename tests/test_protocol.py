@@ -218,7 +218,7 @@ def main():
         status, body = dash_req("/v1/status")
         st = json.loads(body)
         assert len(st["files"]) >= 4 and st["lastPhone"] == "هاتف تجريبي", st
-        assert st["version"] == "1.3.3" and st["phoneConnected"] is True, st
+        assert st["version"] == "1.3.4" and st["phoneConnected"] is True, st
         assert st["tls"] is True and st["fingerprint"] == fingerprint, st
         assert "manifestUrl" not in st["update"], st["update"]
         print(f"PASS dashboard status: {len(st['files'])} files, phone connected live over TLS, v{st['version']}")
@@ -325,6 +325,18 @@ def main():
         status, _ = phone_req("/v1/hello", payload3["token"], payload3["fp"], "POST", data=b"")
         assert status == 200, status
         print("PASS QR rotation revokes old token + old fingerprint; new QR connects")
+
+        # --- calm UI + quit control (v1.3.4 user feedback)
+        status, body = dash_req("/")
+        html = body.decode("utf-8")
+        assert status == 200 and "إغلاق البرنامج" in html, "quit control missing"
+        assert "infinite" not in html, "looping/pulsing animation still in dashboard"
+        print("PASS dashboard calm (no looping animation) with quit control")
+
+        status, _ = dash_req("/v1/quit", "POST", {}, b"")
+        assert status == 200, status
+        server.wait(timeout=10)
+        print("PASS quit endpoint stops the program cleanly")
 
         print("\nALL TESTS PASSED")
     finally:

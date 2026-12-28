@@ -9,6 +9,10 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -72,6 +76,8 @@ public class MainActivity extends Activity {
     private boolean authFailed;
     private boolean fingerprintFailed;
     private boolean heartbeatInFlight;
+    private int reconnectAttempts;
+    private ConnectivityManager.NetworkCallback networkCallback;
     private long lastDiscoveryAt;
     private long lastHelloOkAt;
     private UpdateManager.Manifest pendingUpdate;
@@ -106,10 +112,12 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         client = new WaselClient(Build.MODEL != null ? Build.MODEL : "Android");
+        client.setContext(getApplicationContext());
         pairing = loadPairing();
         buildUi();
         refreshStatusUi();
         refreshFilesUi();
+        registerNetworkWatcher();
         if (pairing != null) reconnect(false);
         checkForUpdate(false);
     }
@@ -202,7 +210,7 @@ public class MainActivity extends Activity {
         Ui.margins(scanButton, this, 0, 16, 0, 0);
 
         LinearLayout secondaryRow = Ui.isNarrow(this) ? Ui.column(this) : Ui.row(this);
-        discoverButton = Ui.ghostButton(this, "اكتشاف تلقائي");
+        discoverButton = Ui.ghostButton(this, "بحث يدوي (احتياطي)");
         discoverButton.setOnClickListener(v -> discover());
         forgetButton = Ui.ghostButton(this, "نسيان الكمبيوتر");
         forgetButton.setOnClickListener(v -> forgetPairing());
@@ -404,8 +412,8 @@ public class MainActivity extends Activity {
             reconnectButton.setVisibility(View.GONE);
         } else {
             statusTitle.setText(pairing.name + " — مش متصل دلوقتي");
-            statusSub.setText("الكمبيوتر مش بيرد. اتأكد إن برنامج «واصل» شغال عليه وإنكم على نفس الواي فاي (أو هوت سبوت الموبايل). "
-                    + "أول ما يرجع هنتصل بيه لوحدنا من غير مسح QR تاني.");
+            statusSub.setText("بندور على الكمبيوتر تلقائيًا وهنتصل بيه لوحدنا أول ما يظهر على نفس الشبكة — "
+                    + "من غير ما تدوس أي زرار ومن غير مسح QR تاني. اتأكد بس إن برنامج «واصل» شغال عليه.");
             statusDot.setBackground(Ui.rounded(Color.parseColor("#F59E0B"), 99, this));
             scanButton.setVisibility(View.VISIBLE);
             scanButton.setText("امسح رمز QR من جديد");
@@ -595,18 +603,34 @@ public class MainActivity extends Activity {
         io.execute(() -> {
             String result = client.hello(pairing);
             long now = System.currentTimeMillis();
-            if (result == null && (announce || now - lastDiscoveryAt > 30000)) {
-                // Discovery only refreshes the address; token + pinned
-                // fingerprint from the QR code are kept untouched.
+            if (result == null && (announce || now - lastDiscoveryAt > 6000)) {
+                // Automatic rediscovery: the PC may have a new IP (or a
+                // new name). Discovery only supplies candidate addresses;
+                // a candidate is adopted ONLY after hello() succeeds with
+                // the pairing token and the QR-pinned fingerprint, so a
+                // stranger on the LAN can never hijack the pairing.
                 lastDiscoveryAt = now;
-                for (WaselClient.Pairing found : client.discover(2500)) {
-                    if (found.name.equals(pairing.name)) {
-                        pairing.hosts = found.hosts;
-                        pairing.port = found.port;
-                        pairing.activeHost = found.activeHost;
-                        result = client.hello(pairing);
+                java.util.List<WaselClient.Pairing> candidates = client.discover(1800);
+                candidates.sort((a, b) -> Boolean.compare(
+                        !a.name.equals(pairing.name), !b.name.equals(pairing.name)));
+                for (WaselClient.Pairing found : candidates) {
+                    java.util.List<String> oldHosts = pairing.hosts;
+                    int oldPort = pairing.port;
+                    String oldActive = pairing.activeHost;
+                    pairing.hosts = found.hosts;
+                    pairing.port = found.port;
+                    pairing.activeHost = found.activeHost;
+                    result = client.hello(pairing);
+                    if (result != null && !"unauthorized".equals(result)
+                            && !"fingerprint-mismatch".equals(result)) {
+                        if (!found.name.equals(pairing.name)) pairing.name = found.name;
                         break;
                     }
+                    pairing.hosts = oldHosts;
+                    pairing.port = oldPort;
+                    pairing.activeHost = oldActive;
+                    if ("fingerprint-mismatch".equals(result)) break;
+                    result = null;
                 }
             }
             final String r = result;
@@ -618,6 +642,7 @@ public class MainActivity extends Activity {
                 authFailed = "unauthorized".equals(r);
                 fingerprintFailed = "fingerprint-mismatch".equals(r);
                 if (connected) {
+                    reconnectAttempts = 0;
                     lastHelloOkAt = System.currentTimeMillis();
                     savePairing();
                     if (announce || !wasConnected) {
@@ -635,13 +660,62 @@ public class MainActivity extends Activity {
         });
     }
 
+    // Automatic reconnection loop: while disconnected it retries on its
+    // own with gentle backoff (2.5s → 15s cap) and rediscovers the PC if
+    // its address changed — the user never has to press a discover
+    // button. While connected it is a light 10s heartbeat. It only runs
+    // while the app is in the foreground (onPause stops it), so battery
+    // use stays negligible.
     private final Runnable heartbeatTick = new Runnable() {
         @Override
         public void run() {
             if (pairing != null && !sending && !authFailed && !fingerprintFailed) reconnect(false);
-            heartbeat.postDelayed(this, 8000);
+            long delay;
+            if (connected) {
+                delay = 10000;
+            } else {
+                long[] backoff = {2500, 4000, 6000, 10000, 15000};
+                delay = backoff[Math.min(reconnectAttempts, backoff.length - 1)];
+                reconnectAttempts++;
+            }
+            heartbeat.postDelayed(this, delay);
         }
     };
+
+    /** Reconnect the moment Wi-Fi/hotspot connectivity (re)appears. */
+    private void registerNetworkWatcher() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null) return;
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    onNetworkBack();
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network,
+                                                  NetworkCapabilities caps) {
+                    onNetworkBack();
+                }
+            };
+            cm.registerNetworkCallback(new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    .build(), networkCallback);
+        } catch (Exception ignored) {
+            // The heartbeat loop still reconnects on its own.
+        }
+    }
+
+    private void onNetworkBack() {
+        runOnUiThread(() -> {
+            reconnectAttempts = 0;
+            lastDiscoveryAt = 0; // allow immediate rediscovery
+            if (!connected) reconnect(false);
+        });
+    }
 
     private void discover() {
         toast("بندور على كمبيوتر «واصل» على الشبكة…");
@@ -819,6 +893,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // Returning to the app: recognize the paired computer again
+        // automatically, including rediscovery if its IP changed.
+        reconnectAttempts = 0;
+        lastDiscoveryAt = 0;
         heartbeat.removeCallbacks(heartbeatTick);
         heartbeat.post(heartbeatTick);
         // Back from the "install unknown apps" settings screen?
@@ -837,6 +915,15 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         heartbeat.removeCallbacks(heartbeatTick);
+        if (networkCallback != null) {
+            try {
+                ConnectivityManager cm = (ConnectivityManager)
+                        getSystemService(CONNECTIVITY_SERVICE);
+                if (cm != null) cm.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {
+            }
+            networkCallback = null;
+        }
         io.shutdownNow();
         updateIo.shutdownNow();
         super.onDestroy();

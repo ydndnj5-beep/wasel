@@ -167,9 +167,15 @@ public final class WaselClient {
     }
 
     private final String deviceName;
+    private android.content.Context appContext;
 
     public WaselClient(String deviceName) {
         this.deviceName = deviceName;
+    }
+
+    /** Enables the Wi-Fi multicast lock during UDP discovery. */
+    public void setContext(android.content.Context context) {
+        this.appContext = context != null ? context.getApplicationContext() : null;
     }
 
     /** Thrown when the PC presents a certificate that is not the pinned one. */
@@ -298,7 +304,20 @@ public final class WaselClient {
     public List<Pairing> discover(int timeoutMs) {
         List<Pairing> found = new ArrayList<>();
         DatagramSocket socket = null;
+        android.net.wifi.WifiManager.MulticastLock lock = null;
         try {
+            // Many Android devices filter broadcast/multicast replies
+            // unless a multicast lock is held; hold one only for the
+            // short discovery window.
+            if (appContext != null) {
+                android.net.wifi.WifiManager wifi = (android.net.wifi.WifiManager)
+                        appContext.getSystemService(android.content.Context.WIFI_SERVICE);
+                if (wifi != null) {
+                    lock = wifi.createMulticastLock("wasel-discovery");
+                    lock.setReferenceCounted(false);
+                    lock.acquire();
+                }
+            }
             socket = new DatagramSocket();
             socket.setBroadcast(true);
             socket.setSoTimeout(400);
@@ -347,6 +366,7 @@ public final class WaselClient {
         } catch (IOException ignored) {
         } finally {
             if (socket != null) socket.close();
+            if (lock != null && lock.isHeld()) lock.release();
         }
         return found;
     }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Faithful UI mockups of Wasel 1.3.3 (phone + Windows) using the app's real
+"""Faithful UI mockups of Wasel 1.3.4 (phone + Windows) using the app's real
 colors, texts and layout from android Ui.java/MainActivity.java and windows/ui.go."""
 import random
 from PIL import Image, ImageDraw, ImageFont
@@ -83,7 +83,7 @@ def phone():
     # header (RTL: logo right)
     logo(img, d, W - 150, 70, 92)
     txt(d, (W - 175, 62), "واصل.", 64, TEXT, "Bold")
-    txt(d, (W - 175, 140), "ملفاتك توصل للكمبيوتر من غير ما تسحب من الباقة", 27, MUTED)
+    txt(d, (W - 175, 152), "ملفاتك توصل للكمبيوتر من غير ما تسحب من الباقة", 27, MUTED)
     # status card
     rr(d, (50, 230, W - 50, 480), 34, fill=PANEL, outline=LINE, width=2)
     d.ellipse([W - 115, 272, W - 85, 302], fill=LIME)
@@ -118,11 +118,11 @@ def phone():
     rr(d, (50, 1385, W - 50, 1625), 34, fill=PANEL, outline=LINE, width=2)
     txt(d, (W - 90, 1415), "التحديثات", 36, TEXT, "Bold")
     txt(d, (W - 90, 1472), "أنت على أحدث إصدار", 29, TEAL, "SemiBold")
-    txt(d, (W - 90, 1518), "التحديثات توصلك من جوه التطبيق، من غير روابط.", 27, MUTED)
-    grad_rr(img, (90, 1548, W - 90, 1608), 24)
+    txt(d, (W - 90, 1510), "التحديثات توصلك من جوه التطبيق، من غير روابط.", 26, MUTED)
+    grad_rr(img, (90, 1558, W - 90, 1616), 24)
     d = ImageDraw.Draw(img)
-    center(d, W // 2, 1576, "حدّث النسخة", 32, DARK, "Bold")
-    center(d, W // 2, 1645, "نقل محلي 100% · بدون إنترنت · مش بيسحب من الباقة", 27, LIME, "Bold")
+    center(d, W // 2, 1586, "حدّث النسخة", 32, DARK, "Bold")
+    center(d, W // 2, 1645, "نقل محلي 100% - بدون إنترنت - مش بيسحب من الباقة", 27, LIME, "Bold")
     center(d, W // 2, 1695, "واصل إصدار ١٫٣٫٣", 26, MUTED)
     img.save("/home/hatch/workspace/your_files/wasel/wasel-phone.png")
 
@@ -137,7 +137,7 @@ def windows():
     rr(d, (1180, 188, 1540, 252), 32, fill=PANEL, outline=TEAL, width=2)
     center(d, 1360, 218, "اتصال مشفّر", 29, TEAL, "SemiBold")
     rr(d, (60, 188, 590, 252), 32, fill=PANEL, outline=LIME, width=2)
-    center(d, 325, 218, "نقل محلي 100% · مش بيسحب من الباقة", 27, LIME, "Bold")
+    center(d, 325, 218, "نقل محلي 100% - مش بيسحب من الباقة", 27, LIME, "Bold")
     rr(d, (620, 188, 1150, 252), 32, fill=PANEL, outline=LINE, width=2)
     d.ellipse([1088, 208, 1112, 232], fill=LIME)
     center(d, 850, 218, "متصل بالموبايل وجاهز للنقل", 29, TEXT, "SemiBold")

@@ -1,4 +1,4 @@
-# واصل — Wasel (v1.3.3)
+# واصل — Wasel (v1.3.4)
 
 نقل ملفات من الموبايل للكمبيوتر داخل الشبكة المحلية، من غير إنترنت ومن غير ما يسحب من الباقة.
 امسح QR مرة واحدة، وبعد كده: اختر ملفاتك ودوس «إرسال».
@@ -42,7 +42,7 @@ handlers في Go)، وطبقة الواجهة (نظام تصميم واحد `Ui.
 
 ```bash
 cd windows
-GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o Wasel-Windows.exe .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w -H=windowsgui' -o Wasel-Windows.exe .
 ```
 
 أندرويد (أدوات SDK الرسمية: aapt2 + javac + d8 + apksigner):

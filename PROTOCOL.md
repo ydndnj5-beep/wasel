@@ -107,8 +107,8 @@ discarded before each check.
 ```json
 {
   "app": "wasel",
-  "version": "1.3.3",
-  "versionCode": 7,
+  "version": "1.3.4",
+  "versionCode": 8,
   "notes": "What is new, shown in both apps",
   "publishedAt": "2026-12-26T18:00:00Z",
   "windows": {"url": "https://…/Wasel-Windows.exe", "sha256": "<hex>", "size": 6538752},

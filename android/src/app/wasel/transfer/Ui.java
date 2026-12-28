@@ -197,37 +197,33 @@ final class Ui {
         return "ملف";
     }
 
-    // ---- Light motion -------------------------------------------------
-    // Transform/alpha only, short durations, no layout thrash. Entrance
-    // runs once per screen build; the status pulse is a gentle scale on
-    // a 12dp dot. Nothing animates continuously at full frame rate.
+    // ---- Calm motion --------------------------------------------------
+    // One gentle fade on entrance and a fade on success. No pulsing,
+    // floating, scaling or shaking anywhere: the user reported the
+    // previous looping animations as a trembling UI («الرعشه»).
 
-    /** Staggered fade+rise for the top-level blocks of a screen. */
+    /** Gentle fade-in for the top-level blocks of a screen. */
     static void animateEntrance(android.view.ViewGroup parent, Context c) {
         for (int i = 0; i < parent.getChildCount(); i++) {
             android.view.View child = parent.getChildAt(i);
             child.setAlpha(0f);
-            child.setTranslationY(dp(c, 18));
-            child.animate().alpha(1f).translationY(0f)
-                    .setStartDelay(60L * i)
-                    .setDuration(420)
-                    .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f))
+            child.animate().alpha(1f)
+                    .setStartDelay(40L * i)
+                    .setDuration(300)
                     .start();
         }
     }
 
-    /** Subtle press feedback: quick scale down/up on touch. */
+    /** Subtle press feedback: brief opacity dip, no scaling. */
     static void pressFeedback(android.view.View v) {
         v.setOnTouchListener((view, event) -> {
             switch (event.getActionMasked()) {
                 case android.view.MotionEvent.ACTION_DOWN:
-                    view.animate().scaleX(0.97f).scaleY(0.97f).setDuration(90).start();
+                    view.animate().alpha(0.82f).setDuration(80).start();
                     break;
                 case android.view.MotionEvent.ACTION_UP:
                 case android.view.MotionEvent.ACTION_CANCEL:
-                    view.animate().scaleX(1f).scaleY(1f).setDuration(160)
-                            .setInterpolator(new android.view.animation.DecelerateInterpolator())
-                            .start();
+                    view.animate().alpha(1f).setDuration(140).start();
                     break;
                 default:
                     break;
@@ -236,23 +232,12 @@ final class Ui {
         });
     }
 
-    private static android.animation.ObjectAnimator statusPulse;
-
-    /** Gentle breathing pulse on the connected dot; stopped otherwise. */
+    /** Connected dot is steady now — color carries the state, no pulse. */
     static void pulseDot(android.view.View dot, boolean on) {
-        if (statusPulse != null) { statusPulse.cancel(); statusPulse = null; }
+        dot.animate().cancel();
         dot.setScaleX(1f);
         dot.setScaleY(1f);
-        if (!on) return;
-        android.animation.PropertyValuesHolder sx =
-                android.animation.PropertyValuesHolder.ofFloat("scaleX", 1f, 1.35f, 1f);
-        android.animation.PropertyValuesHolder sy =
-                android.animation.PropertyValuesHolder.ofFloat("scaleY", 1f, 1.35f, 1f);
-        statusPulse = android.animation.ObjectAnimator.ofPropertyValuesHolder(dot, sx, sy);
-        statusPulse.setDuration(1800);
-        statusPulse.setRepeatCount(android.animation.ValueAnimator.INFINITE);
-        statusPulse.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
-        statusPulse.start();
+        dot.setAlpha(1f);
     }
 
     /** Smooth progress instead of jumpy steps (API 24+ animated setter). */
@@ -260,23 +245,15 @@ final class Ui {
         bar.setProgress(value, true);
     }
 
-    /** Gentle idle float for the logo — alive, but never distracting. */
+    /** Logo stays still. Kept as a no-op so callers stay simple. */
     static void floatView(android.view.View v) {
-        android.animation.ObjectAnimator a = android.animation.ObjectAnimator.ofFloat(
-                v, "translationY", 0f, -dp(v.getContext(), 4), 0f);
-        a.setDuration(4200);
-        a.setRepeatCount(android.animation.ValueAnimator.INFINITE);
-        a.setInterpolator(new android.view.animation.AccelerateDecelerateInterpolator());
-        a.start();
+        v.animate().cancel();
+        v.setTranslationY(0f);
     }
 
-    /** Small success pop for result text. */
+    /** Gentle fade-in for result text. */
     static void popIn(android.view.View v) {
         v.setAlpha(0f);
-        v.setScaleX(0.96f);
-        v.setScaleY(0.96f);
-        v.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(320)
-                .setInterpolator(new android.view.animation.OvershootInterpolator(1.4f))
-                .start();
+        v.animate().alpha(1f).setDuration(280).start();
     }
 }
