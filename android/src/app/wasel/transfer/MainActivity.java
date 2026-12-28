@@ -22,6 +22,7 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -136,12 +137,13 @@ public class MainActivity extends Activity {
         scroll.addView(centerWrap, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Header: logo + wordmark
+        // Header: logo + wordmark. The mark is the letter «و» drawn as a
+        // connection path between a monitor and a phone (ic_logo).
         LinearLayout header = Ui.row(this);
-        TextView logo = Ui.text(this, "و", 30, Ui.ON_GRADIENT, true);
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.ic_logo);
+        logo.setContentDescription("شعار واصل");
         Ui.floatView(logo);
-        logo.setGravity(Gravity.CENTER);
-        logo.setBackground(Ui.signalGradient(this, 18));
         header.addView(logo, new LinearLayout.LayoutParams(Ui.dp(this, 58), Ui.dp(this, 58)));
 
         LinearLayout titles = Ui.column(this);
@@ -181,6 +183,18 @@ public class MainActivity extends Activity {
         statusBadge.setMinHeight(Ui.dp(this, 44));
         deviceCard.addView(statusBadge, Ui.matchWrap());
         Ui.margins(statusBadge, this, 0, 14, 0, 0);
+
+        // Local-only guarantee badge: the client refuses any non-LAN
+        // address before connecting, so this is enforced, not a slogan.
+        TextView localBadge = Ui.text(this,
+                "نقل محلي 100% · بدون إنترنت · مش بيسحب من الباقة",
+                13.5f, Ui.LIME, true);
+        localBadge.setGravity(Gravity.CENTER);
+        localBadge.setPadding(Ui.dp(this, 14), Ui.dp(this, 8),
+                Ui.dp(this, 14), Ui.dp(this, 8));
+        localBadge.setBackground(Ui.outline(this, Ui.LIME, 999));
+        deviceCard.addView(localBadge, Ui.matchWrap());
+        Ui.margins(localBadge, this, 0, 10, 0, 0);
 
         scanButton = Ui.primaryButton(this, "امسح رمز QR من الكمبيوتر");
         scanButton.setOnClickListener(v -> startScan());

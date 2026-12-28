@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Wasel logo for the in-app header: و connection path, monitor, phone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="58dp" android:height="58dp"
+    android:viewportWidth="512" android:viewportHeight="512">
+    <path android:pathData="M115,0 h282 a115,115 0 0 1 115,115 v282 a115,115 0 0 1 -115,115 h-282 a115,115 0 0 1 -115,-115 v-282 a115,115 0 0 1 115,-115 z"
+        android:fillColor="#0B4258" />
+    <path android:pathData="M82,92 h96 a18,18 0 0 1 18,18 v60 a18,18 0 0 1 -18,18 h-96 a18,18 0 0 1 -18,-18 v-60 a18,18 0 0 1 18,-18 z" android:strokeColor="#EEF3FF" android:strokeWidth="22" android:strokeLineCap="round" android:fillColor="#00000000" />
+    <path android:pathData="M130,196 v28 M96,228 h68" android:strokeColor="#EEF3FF" android:strokeWidth="18" android:strokeLineCap="round" android:fillColor="#00000000" />
+    <path android:pathData="M274,178 a66,66 0 1 0 132,0 a66,66 0 1 0 -132,0" android:strokeColor="#EEF3FF" android:strokeWidth="44" android:strokeLineCap="round" android:fillColor="#00000000" />
+    <path android:pathData="M374,224 c30,108 -44,184 -140,184 c-46,0 -74,-14 -82,-36" android:strokeColor="#EEF3FF" android:strokeWidth="44" android:strokeLineCap="round" android:fillColor="#00000000" />
+    <path android:pathData="M96,322 h28 a20,20 0 0 1 20,20 v74 a20,20 0 0 1 -20,20 h-28 a20,20 0 0 1 -20,-20 v-74 a20,20 0 0 1 20,-20 z" android:strokeColor="#EEF3FF" android:strokeWidth="22" android:strokeLineCap="round" android:fillColor="#00000000" />
+    <path android:pathData="M215,128 a11,11 0 1 0 22,0 a11,11 0 1 0 -22,0" android:fillColor="#A3E635" />
+    <path android:pathData="M243,142 a11,11 0 1 0 22,0 a11,11 0 1 0 -22,0" android:fillColor="#A3E635" />
+    <path android:pathData="M320,178 a20,20 0 1 0 40,0 a20,20 0 1 0 -40,0" android:fillColor="#A3E635" />
+    <path android:pathData="M103,409 a7,7 0 1 0 14,0 a7,7 0 1 0 -14,0" android:fillColor="#A3E635" />
+</vector>

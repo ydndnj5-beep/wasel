@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -39,5 +40,29 @@ func TestHumanSizeAndHostScore(t *testing.T) {
 	if !(hostScore("192.168.43.2") < hostScore("192.168.1.5") &&
 		hostScore("192.168.1.5") < hostScore("10.0.0.5")) {
 		t.Fatal("hotspot subnet must be preferred")
+	}
+}
+
+func TestPrivateLanGuard(t *testing.T) {
+	for _, h := range []string{"192.168.1.5", "192.168.43.10", "10.0.0.7",
+		"172.16.0.2", "172.31.255.1", "169.254.10.20"} {
+		if !isPrivateLanIP(net.ParseIP(h)) {
+			t.Errorf("private LAN host %s rejected", h)
+		}
+	}
+	for _, h := range []string{"8.8.8.8", "1.1.1.1", "172.32.0.1", "172.15.0.1",
+		"192.169.1.1", "100.64.0.1", "203.0.113.9", "127.0.0.1"} {
+		if isPrivateLanIP(net.ParseIP(h)) {
+			t.Errorf("non-LAN host %s accepted for advertising", h)
+		}
+	}
+	got := filterPrivateLanHosts([]string{"8.8.8.8", "192.168.1.5", "example.com", "10.1.2.3"})
+	if len(got) != 2 || got[0] != "192.168.1.5" || got[1] != "10.1.2.3" {
+		t.Errorf("filterPrivateLanHosts = %v", got)
+	}
+	for _, h := range lanHosts() {
+		if h != "127.0.0.1" && !isPrivateLanIP(net.ParseIP(h)) {
+			t.Errorf("lanHosts advertised non-LAN address %s", h)
+		}
 	}
 }

@@ -8,6 +8,7 @@ const dashboardHTML = `<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>واصل — نقل الملفات بدون نت</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
   :root{
     --ink:#070d1a; --panel:#0d1628; --panel2:#111e36; --line:#1e2c47;
@@ -30,9 +31,8 @@ const dashboardHTML = `<!doctype html>
     to{background-position:12% 8%,88% 92%,42% 52%,0 0}}
   .wrap{max-width:1180px;margin:auto;padding:clamp(16px,3vw,32px) clamp(12px,3vw,24px) 48px}
   header{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
-  .logo{flex:0 0 auto;animation:logofloat 4.5s ease-in-out infinite;width:58px;height:58px;border-radius:18px;background:var(--grad);
-    display:grid;place-items:center;font-size:30px;font-weight:800;color:#04222b;
-    box-shadow:0 10px 30px #2dd4bf44}
+  .logo{flex:0 0 auto;animation:logofloat 4.5s ease-in-out infinite;width:58px;height:58px}
+  .logo svg{display:block;width:100%;height:100%;border-radius:18px;box-shadow:0 10px 30px #2dd4bf44}
   h1{margin:0;font-size:clamp(26px,4vw,36px);letter-spacing:-.5px;line-height:1.2}
   h1 .dot{color:var(--lime)}
   .tag{color:var(--muted);margin-top:2px;font-size:clamp(13px,1.6vw,15px)}
@@ -44,6 +44,7 @@ const dashboardHTML = `<!doctype html>
   .dotlive{flex:0 0 auto;width:10px;height:10px;border-radius:50%;background:#64748b}
   .dotlive.on{background:var(--lime);box-shadow:0 0 0 5px #a3e63522}
   .lockpill{color:var(--teal);border-color:#2dd4bf55}
+  .localpill{color:var(--lime);border-color:#a3e63566;font-weight:700}
   .grid{display:grid;grid-template-columns:minmax(300px,380px) minmax(0,1fr);gap:20px;margin-top:26px;align-items:start}
   .stack{display:grid;gap:20px;min-width:0}
   .card{background:linear-gradient(180deg,var(--panel2),var(--panel));transition:transform .25s ease,border-color .25s ease,box-shadow .25s ease;
@@ -129,7 +130,7 @@ const dashboardHTML = `<!doctype html>
     .pills{margin-inline-start:0;width:100%}
   }
   @media(max-width:560px){
-    .logo{width:48px;height:48px;border-radius:14px;font-size:25px}
+    .logo{width:48px;height:48px}.logo svg{border-radius:14px}
     .pill{flex:1 1 100%;justify-content:center;text-align:center}
     .rowbtns button{flex:1 1 100%}
     .qrbox{width:min(230px,78vw)}
@@ -140,12 +141,13 @@ const dashboardHTML = `<!doctype html>
 <body>
 <div class="wrap">
   <header>
-    <div class="logo">و</div>
+    <div class="logo"><svg viewBox="0 0 512 512" role="img" aria-label="شعار واصل"><defs><linearGradient id="wbg" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#082f3f"/><stop offset="1" stop-color="#0e7490"/></linearGradient></defs><rect width="512" height="512" rx="115" fill="url(#wbg)"/><g fill="none" stroke="#eef3ff" stroke-linecap="round"><rect x="64" y="92" width="132" height="96" rx="18" stroke-width="22"/><path d="M130 196v28M96 228h68" stroke-width="18"/><circle cx="340" cy="178" r="66" stroke-width="44"/><path d="M374 224c30 108-44 184-140 184-46 0-74-14-82-36" stroke-width="44"/><rect x="76" y="322" width="68" height="114" rx="20" stroke-width="22"/></g><g fill="#a3e635"><circle cx="226" cy="128" r="11"/><circle cx="254" cy="142" r="11"/><circle cx="340" cy="178" r="20"/><circle cx="110" cy="409" r="7"/></g></svg></div>
     <div>
       <h1>واصل<span class="dot">.</span></h1>
       <div class="tag">ملفاتك توصل من الموبايل للكمبيوتر… من غير ما تسحب من الباقة</div>
     </div>
     <div class="pills">
+      <div class="pill localpill">نقل محلي 100% · بدون إنترنت · مش بيسحب من الباقة</div>
       <div class="pill lockpill"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>اتصال مشفّر TLS</div>
       <div class="pill" role="status" aria-live="polite"><span class="dotlive" id="liveDot"></span><span id="liveText">بانتظار الموبايل</span></div>
     </div>
@@ -275,3 +277,6 @@ tick();setInterval(tick,800);
 </script>
 </body>
 </html>`
+
+// Favicon: same و connection-path mark as the dashboard header logo.
+const faviconSVG = `<svg viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="wbg" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#082f3f"/><stop offset="1" stop-color="#0e7490"/></linearGradient></defs><rect width="512" height="512" rx="115" fill="url(#wbg)"/><g fill="none" stroke="#eef3ff" stroke-linecap="round"><rect x="64" y="92" width="132" height="96" rx="18" stroke-width="22"/><path d="M130 196v28M96 228h68" stroke-width="18"/><circle cx="340" cy="178" r="66" stroke-width="44"/><path d="M374 224c30 108-44 184-140 184-46 0-74-14-82-36" stroke-width="44"/><rect x="76" y="322" width="68" height="114" rx="20" stroke-width="22"/></g><g fill="#a3e635"><circle cx="226" cy="128" r="11"/><circle cx="254" cy="142" r="11"/><circle cx="340" cy="178" r="20"/><circle cx="110" cy="409" r="7"/></g></svg>`

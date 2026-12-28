@@ -1,7 +1,11 @@
 # Wasel Protocol v2 — بروتوكول «واصل» (TLS pinned via QR)
 
 Local-first file transfer between Android and Windows. No cloud, no account,
-no internet route is used for file data: everything stays on the LAN
+no internet route is used for file data: everything stays on the LAN. This is enforced, not just intended: the
+Android client refuses any host that is not private/link-local
+(10/8, 172.16/12, 192.168/16, 169.254/16, loopback) at pairing parse,
+discovery adoption and connection open, before any socket; the PC only
+ever advertises private LAN addresses in QR/discovery
 (same Wi-Fi, or the phone's hotspot with mobile data off).
 
 ## Roles
@@ -103,8 +107,8 @@ discarded before each check.
 ```json
 {
   "app": "wasel",
-  "version": "1.3.2",
-  "versionCode": 6,
+  "version": "1.3.3",
+  "versionCode": 7,
   "notes": "What is new, shown in both apps",
   "publishedAt": "2026-12-26T18:00:00Z",
   "windows": {"url": "https://…/Wasel-Windows.exe", "sha256": "<hex>", "size": 6538752},

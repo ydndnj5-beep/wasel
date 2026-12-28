@@ -42,6 +42,48 @@ public final class WaselClient {
     public static final int DISCOVERY_PORT = 47822;
     private static final String DISCOVER_MAGIC = "WASEL_DISCOVER_V1";
 
+    /**
+     * Hard local-only guarantee: transfers may ONLY ever go to a private
+     * or link-local LAN address (10/8, 172.16/12, 192.168/16,
+     * 169.254/16) or loopback (never leaves the device). A public IP or
+     * a hostname is refused before any socket is opened, so file data
+     * physically cannot route over the internet or a mobile-data plan.
+     */
+    public static boolean isPrivateLanHost(String host) {
+        if (host == null) return false;
+        String[] parts = host.trim().split("\\.");
+        if (parts.length != 4) return false;
+        int[] o = new int[4];
+        for (int i = 0; i < 4; i++) {
+            if (parts[i].isEmpty() || parts[i].length() > 3) return false;
+            for (char c : parts[i].toCharArray()) if (!Character.isDigit(c)) return false;
+            o[i] = Integer.parseInt(parts[i]);
+            if (o[i] > 255) return false;
+        }
+        if (o[0] == 10) return true;                              // 10/8
+        if (o[0] == 172 && o[1] >= 16 && o[1] <= 31) return true; // 172.16/12
+        if (o[0] == 192 && o[1] == 168) return true;              // 192.168/16
+        if (o[0] == 169 && o[1] == 254) return true;              // link-local
+        if (o[0] == 127) return true;                             // loopback
+        return false;
+    }
+
+    /** Keeps only private/link-local LAN hosts, de-duplicated. */
+    public static List<String> filterLanHosts(List<String> candidates) {
+        List<String> out = new ArrayList<>();
+        if (candidates != null) {
+            for (String h : candidates) {
+                if (isPrivateLanHost(h) && !out.contains(h)) out.add(h);
+            }
+        }
+        return out;
+    }
+
+    static final String NON_LAN_ERROR =
+            "العنوان ده مش عنوان شبكة محلية، وواصل بيرفض يتصل بأي عنوان "
+            + "بره الشبكة المحلية عشان النقل ما يسحبش من الباقة أبدًا. "
+            + "امسح رمز QR اللي على شاشة الكمبيوتر من جديد.";
+
     public static final class Pairing {
         public String name;
         public int port;
@@ -87,9 +129,17 @@ public final class WaselClient {
                 throw new IllegalArgumentException("payload missing fingerprint");
             }
             JSONArray hosts = o.getJSONArray("hosts");
-            for (int i = 0; i < hosts.length(); i++) p.hosts.add(hosts.getString(i));
-            p.activeHost = o.optString("activeHost", null);
-            if (p.hosts.isEmpty() || p.token.isEmpty()) {
+            List<String> raw = new ArrayList<>();
+            for (int i = 0; i < hosts.length(); i++) raw.add(hosts.getString(i));
+            // Local-only guard: drop any non-LAN address a QR payload
+            // might carry; never connect to it.
+            p.hosts = filterLanHosts(raw);
+            String active = o.optString("activeHost", null);
+            p.activeHost = isPrivateLanHost(active) ? active : null;
+            if (p.hosts.isEmpty()) {
+                throw new IllegalArgumentException(NON_LAN_ERROR);
+            }
+            if (p.token.isEmpty()) {
                 throw new IllegalArgumentException("incomplete payload");
             }
             return p;
@@ -103,8 +153,11 @@ public final class WaselClient {
 
         List<String> orderedHosts() {
             List<String> out = new ArrayList<>();
-            if (activeHost != null && hosts.contains(activeHost)) out.add(activeHost);
-            for (String h : hosts) if (!out.contains(h)) out.add(h);
+            if (activeHost != null && hosts.contains(activeHost)
+                    && isPrivateLanHost(activeHost)) out.add(activeHost);
+            for (String h : hosts) {
+                if (isPrivateLanHost(h) && !out.contains(h)) out.add(h);
+            }
             return out;
         }
     }
@@ -186,6 +239,11 @@ public final class WaselClient {
     }
 
     private HttpURLConnection open(Pairing p, String host, String path, String method) throws IOException {
+        if (!isPrivateLanHost(host)) {
+            // Refused before any connection: no token, no file bytes,
+            // nothing can leave the local network.
+            throw new IOException(NON_LAN_ERROR);
+        }
         if (!p.hasFingerprint()) {
             throw new IOException("WASEL_NEEDS_RESCAN");
         }
@@ -272,9 +330,12 @@ public final class WaselClient {
                     p.port = o.optInt("port", 47821);
                     JSONArray hosts = o.optJSONArray("hosts");
                     if (hosts != null) {
-                        for (int i = 0; i < hosts.length(); i++) p.hosts.add(hosts.getString(i));
+                        List<String> raw = new ArrayList<>();
+                        for (int i = 0; i < hosts.length(); i++) raw.add(hosts.getString(i));
+                        p.hosts = filterLanHosts(raw);
                     }
                     String from = packet.getAddress().getHostAddress();
+                    if (!isPrivateLanHost(from)) continue;
                     if (!p.hosts.contains(from)) p.hosts.add(0, from);
                     p.activeHost = from;
                     boolean dup = false;

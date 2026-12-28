@@ -1,13 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Deep-teal signal gradient (flat shapes; vector drawables have no
+     portable gradient fill across the minSdk range). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="108dp"
-    android:height="108dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <path
-        android:pathData="M0,0 h108 v108 h-108 z"
-        android:fillColor="#0B3B4D" />
-    <path
-        android:pathData="M0,108 L108,0 L108,108 z"
-        android:fillColor="#0E5A63" />
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:pathData="M0,0 h108 v108 h-108 z" android:fillColor="#082F3F" />
+    <path android:pathData="M108,0 L108,108 L0,108 z" android:fillColor="#0E7490" />
+    <path android:pathData="M54,108 L108,54 L108,108 z" android:fillColor="#0B5E73" />
 </vector>

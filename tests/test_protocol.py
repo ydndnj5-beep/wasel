@@ -114,6 +114,13 @@ def main():
     server, body = start_server(env)
     try:
         assert "واصل".encode() in body and "اتصال مشفّر".encode() in body, "dashboard"
+        assert "نقل محلي 100%".encode() in body, "local-only badge missing"
+        assert 'aria-label="شعار واصل"'.encode() in body, "logo mark missing from dashboard"
+        with urllib.request.urlopen(DASH + "/favicon.svg", timeout=5) as r:
+            fav = r.read()
+            assert r.headers.get_content_type() == "image/svg+xml", r.headers
+            assert b"<svg" in fav and b"#a3e635" in fav, "favicon is not the logo mark"
+        print("PASS dashboard logo, favicon and local-only badge served")
         assert "حدّث النسخة".encode() in body and b"manifestUrl" not in body, "update UI must be one button, link hidden"
         print("PASS dashboard serves Arabic UI with encrypted indicator on loopback")
 
@@ -211,7 +218,7 @@ def main():
         status, body = dash_req("/v1/status")
         st = json.loads(body)
         assert len(st["files"]) >= 4 and st["lastPhone"] == "هاتف تجريبي", st
-        assert st["version"] == "1.3.2" and st["phoneConnected"] is True, st
+        assert st["version"] == "1.3.3" and st["phoneConnected"] is True, st
         assert st["tls"] is True and st["fingerprint"] == fingerprint, st
         assert "manifestUrl" not in st["update"], st["update"]
         print(f"PASS dashboard status: {len(st['files'])} files, phone connected live over TLS, v{st['version']}")

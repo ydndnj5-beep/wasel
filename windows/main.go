@@ -30,8 +30,8 @@ import (
 )
 
 const (
-	appVersion     = "1.3.2"
-	appVersionCode = 6
+	appVersion     = "1.3.3"
+	appVersionCode = 7
 	defaultPort    = 47821 // phone-facing TLS port (in the QR code)
 	dashboardPort  = 47823 // loopback-only dashboard port
 	discoveryPort  = 47822
@@ -126,6 +126,7 @@ func main() {
 
 	dashMux := http.NewServeMux()
 	dashMux.HandleFunc("/", s.handleDashboard)
+	dashMux.HandleFunc("/favicon.svg", s.loopbackOnly(s.handleFavicon))
 	dashMux.HandleFunc("/qr.png", s.loopbackOnly(s.handleQR))
 	dashMux.HandleFunc("/v1/status", s.loopbackOnly(s.handleStatus))
 	dashMux.HandleFunc("/v1/rotate-token", s.loopbackOnly(s.handleRotate))
@@ -231,7 +232,7 @@ func lanHosts() []string {
 				continue
 			}
 			ip := ipnet.IP.To4()
-			if ip == nil || !ip.IsPrivate() {
+			if ip == nil || !isPrivateLanIP(ip) {
 				continue
 			}
 			hosts = append(hosts, ip.String())
@@ -244,6 +245,39 @@ func lanHosts() []string {
 		hosts = []string{"127.0.0.1"}
 	}
 	return hosts
+}
+
+// isPrivateLanIP is the hard local-only guard on the PC side: QR codes
+// and discovery only ever advertise private/link-local LAN addresses
+// (10/8, 172.16/12, 192.168/16, 169.254/16), never a public address, so
+// the phone can never be pointed at the internet for a transfer.
+func isPrivateLanIP(ip net.IP) bool {
+	ip = ip.To4()
+	if ip == nil {
+		return false
+	}
+	switch {
+	case ip[0] == 10:
+		return true
+	case ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31:
+		return true
+	case ip[0] == 192 && ip[1] == 168:
+		return true
+	case ip[0] == 169 && ip[1] == 254:
+		return true
+	}
+	return false
+}
+
+// filterPrivateLanHosts drops every non-LAN address from a candidate list.
+func filterPrivateLanHosts(candidates []string) []string {
+	var out []string
+	for _, h := range candidates {
+		if ip := net.ParseIP(h); ip != nil && isPrivateLanIP(ip) {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 func hostScore(ip string) int {
@@ -318,6 +352,12 @@ func (s *server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	fmt.Fprint(w, dashboardHTML)
+}
+
+func (s *server) handleFavicon(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml")
+	w.Header().Set("Cache-Control", "no-store")
+	fmt.Fprint(w, faviconSVG)
 }
 
 func (s *server) handleQR(w http.ResponseWriter, r *http.Request) {
