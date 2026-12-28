@@ -51,6 +51,9 @@ public class ConnectionService extends Service {
 
     static final String ACTION_STOP = "app.wasel.transfer.STOP_CONNECTION";
     static final String ACTION_TRANSFER = "app.wasel.transfer.TRANSFER";
+    static final String ACTION_PAUSE = "app.wasel.transfer.PAUSE_TRANSFER";
+    static final String ACTION_RESUME = "app.wasel.transfer.RESUME_TRANSFER";
+    static final String ACTION_CANCEL = "app.wasel.transfer.CANCEL_TRANSFER";
 
     // Live service state for the UI: the v1.5.1 failure was silent —
     // the user could not tell whether the service ever started.
@@ -61,7 +64,19 @@ public class ConnectionService extends Service {
     /** One queued phone->PC upload, owned by this service (not the UI). */
     public static final class UploadItem {
         public String uri, name, transferId, state = "waiting", error = "";
+        public String relPath, groupId;
         public long size = -1, sent;
+    }
+
+    /** One PC-initiated pull download (file or folder child). */
+    public static final class PullItem {
+        public String fileId, name, transferId, state = "active", relPath, groupId;
+        public long size, sent;
+    }
+
+    public static final class ItemInfo {
+        public String id, name, state;
+        public long size, sent;
     }
 
     public static final class TransferSnapshot {
@@ -69,11 +84,17 @@ public class ConnectionService extends Service {
         public long totalBytes, sentBytes, speedBps;
         public int totalFiles, doneFiles, failedFiles;
         public String currentName = "";
+        public int pausedFiles, cancelledFiles;
         public final Map<String, String> states = new ConcurrentHashMap<>();
+        public final java.util.List<ItemInfo> items =
+                java.util.Collections.synchronizedList(new ArrayList<>());
     }
 
     private static final TransferSnapshot SNAPSHOT = new TransferSnapshot();
     private static final Map<String, UploadItem> QUEUE = new ConcurrentHashMap<>();
+    private static final Map<String, PullItem> PULLS = new ConcurrentHashMap<>();
+    // Pause/cancel flags by transferId, checked by every upload stream.
+    private static final Map<String, String> CONTROLS = new ConcurrentHashMap<>();
     private static final java.util.Set<String> ACTIVE_IDS =
             ConcurrentHashMap.newKeySet();
     public static volatile Runnable transferListener;
@@ -138,6 +159,8 @@ public class ConnectionService extends Service {
     /** Queue uploads into the service; they survive screen-off/UI death. */
     public static void enqueueUploads(Context ctx, List<UploadItem> items) {
         for (UploadItem it : items) {
+            CONTROLS.remove(it.transferId);
+            it.state = "waiting";
             QUEUE.put(it.transferId, it);
             SNAPSHOT.states.put(it.transferId, "waiting");
         }
@@ -159,10 +182,13 @@ public class ConnectionService extends Service {
         try {
             JSONArray arr = new JSONArray();
             for (UploadItem it : QUEUE.values()) {
-                if ("done".equals(it.state)) continue;
+                if ("done".equals(it.state) || "cancelled".equals(it.state)) continue;
                 JSONObject o = new JSONObject();
                 o.put("uri", it.uri); o.put("name", it.name);
                 o.put("size", it.size); o.put("transferId", it.transferId);
+                o.put("state", it.state);
+                if (it.relPath != null) o.put("relPath", it.relPath);
+                if (it.groupId != null) o.put("groupId", it.groupId);
                 arr.put(o);
             }
             if (arr.length() == 0) {
@@ -176,24 +202,158 @@ public class ConnectionService extends Service {
 
     private static void recomputeSnapshot() {
         long total = 0, sent = 0;
-        int done = 0, failed = 0;
+        int done = 0, failed = 0, paused = 0, cancelled = 0, totalFiles = 0;
         String current = "";
+        java.util.List<ItemInfo> items = new ArrayList<>();
         for (UploadItem it : QUEUE.values()) {
+            totalFiles++;
             total += Math.max(0, it.size);
             sent += Math.min(Math.max(0, it.sent), Math.max(0, it.size));
             if ("done".equals(it.state)) done++;
             else if ("failed".equals(it.state)) failed++;
+            else if ("paused".equals(it.state)) paused++;
+            else if ("cancelled".equals(it.state)) cancelled++;
             else if ("sending".equals(it.state) && current.isEmpty()) current = it.name;
             SNAPSHOT.states.put(it.transferId, it.state);
+            ItemInfo info = new ItemInfo();
+            info.id = it.transferId; info.name = it.name; info.state = it.state;
+            info.size = it.size; info.sent = it.sent;
+            items.add(info);
+        }
+        for (PullItem it : PULLS.values()) {
+            if ("done".equals(it.state)) continue;
+            totalFiles++;
+            total += Math.max(0, it.size);
+            sent += Math.min(Math.max(0, it.sent), Math.max(0, it.size));
+            if ("failed".equals(it.state)) failed++;
+            else if ("paused".equals(it.state)) paused++;
+            else if ("cancelled".equals(it.state)) cancelled++;
+            else if (current.isEmpty()) current = it.name;
+            SNAPSHOT.states.put(it.transferId, it.state);
+            ItemInfo info = new ItemInfo();
+            info.id = it.transferId; info.name = it.name; info.state = it.state;
+            info.size = it.size; info.sent = it.sent;
+            items.add(info);
         }
         SNAPSHOT.totalBytes = total;
         SNAPSHOT.sentBytes = sent;
-        SNAPSHOT.totalFiles = QUEUE.size();
+        SNAPSHOT.totalFiles = totalFiles;
         SNAPSHOT.doneFiles = done;
         SNAPSHOT.failedFiles = failed;
+        SNAPSHOT.pausedFiles = paused;
+        SNAPSHOT.cancelledFiles = cancelled;
         SNAPSHOT.currentName = current;
-        SNAPSHOT.active = done + failed < QUEUE.size();
+        SNAPSHOT.active = done + failed + paused + cancelled < totalFiles;
         if (!SNAPSHOT.active) SNAPSHOT.speedBps = 0;
+        synchronized (SNAPSHOT.items) {
+            SNAPSHOT.items.clear();
+            SNAPSHOT.items.addAll(items);
+        }
+    }
+
+    private WaselClient.Control controlFor(String transferId) {
+        return () -> {
+            String c = CONTROLS.get(transferId);
+            if ("pause".equals(c)) return WaselClient.Control.PAUSE;
+            if ("cancel".equals(c)) return WaselClient.Control.CANCEL;
+            return WaselClient.Control.CONTINUE;
+        };
+    }
+
+    /** Pause one transfer (UI, notification, or PC control command).
+     *  The partial file stays on the PC; resume continues from it. */
+    public static void pauseTransfer(Context ctx, String transferId) {
+        CONTROLS.put(transferId, "pause");
+        UploadItem up = QUEUE.get(transferId);
+        if (up != null && !"done".equals(up.state)) up.state = "paused";
+        PullItem pull = PULLS.get(transferId);
+        if (pull != null && !"done".equals(pull.state)) pull.state = "paused";
+        persistQueue(ctx);
+        recomputeSnapshot();
+        notifyTransfer();
+        reportStateAsync(ctx, transferId, "paused");
+    }
+
+    public static void resumeTransfer(Context ctx, String transferId) {
+        CONTROLS.remove(transferId);
+        UploadItem up = QUEUE.get(transferId);
+        if (up != null && ("paused".equals(up.state) || "failed".equals(up.state))) {
+            up.state = "waiting";
+            persistQueue(ctx);
+            recomputeSnapshot();
+            notifyTransfer();
+            ensureRunning(ctx);
+            // Nudge the running service to schedule it now.
+            try {
+                Intent i = new Intent(ctx, ConnectionService.class)
+                        .setAction(ACTION_TRANSFER);
+                if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
+                else ctx.startService(i);
+            } catch (Exception ignored) {
+            }
+        }
+        PullItem pull = PULLS.get(transferId);
+        if (pull != null && "paused".equals(pull.state)) {
+            // The PC re-queues the download command on resume; just
+            // clear the local pause so it runs when it arrives.
+            pull.state = "active";
+            recomputeSnapshot();
+            notifyTransfer();
+        }
+        reportStateAsync(ctx, transferId, "active");
+    }
+
+    /** Cancel one transfer: streams stop, the PC deletes its partial. */
+    public static void cancelTransfer(Context ctx, String transferId) {
+        CONTROLS.put(transferId, "cancel");
+        UploadItem up = QUEUE.get(transferId);
+        if (up != null && !"done".equals(up.state)) up.state = "cancelled";
+        PullItem pull = PULLS.get(transferId);
+        if (pull != null && !"done".equals(pull.state)) pull.state = "cancelled";
+        persistQueue(ctx);
+        recomputeSnapshot();
+        notifyTransfer();
+        reportStateAsync(ctx, transferId, "cancelled");
+    }
+
+    private static void reportStateAsync(Context ctx, String transferId, String state) {
+        new Thread(() -> {
+            try {
+                String saved = prefs(ctx).getString("pairing", null);
+                if (saved == null) return;
+                WaselClient.Pairing pairing = WaselClient.Pairing.fromJson(saved);
+                UploadItem up = QUEUE.get(transferId);
+                PullItem pull = PULLS.get(transferId);
+                String name = up != null ? up.name : pull != null ? pull.name : null;
+                long total = up != null ? up.size : pull != null ? pull.size : 0;
+                String group = up != null ? up.groupId : pull != null ? pull.groupId : null;
+                String rel = up != null ? up.relPath : pull != null ? pull.relPath : null;
+                WaselClient c = new WaselClient(
+                        Build.MODEL != null ? Build.MODEL : "Android");
+                c.setContext(ctx.getApplicationContext());
+                c.postTransferState(pairing, transferId, state, name, total, group, rel);
+            } catch (Exception ignored) {
+            }
+        }).start();
+    }
+
+    /** Wi-Fi band/link/signal for the speed diagnostic (best effort:
+     *  some OEMs hide frequency without location permission). */
+    public static JSONObject wifiInfo(Context ctx) {
+        try {
+            WifiManager wifi = (WifiManager) ctx.getApplicationContext()
+                    .getSystemService(WIFI_SERVICE);
+            if (wifi == null) return null;
+            android.net.wifi.WifiInfo info = wifi.getConnectionInfo();
+            if (info == null) return null;
+            JSONObject o = new JSONObject();
+            o.put("freqMHz", Build.VERSION.SDK_INT >= 21 ? info.getFrequency() : -1);
+            o.put("linkMbps", info.getLinkSpeed());
+            o.put("rssi", info.getRssi());
+            return o;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     public static void stop(Context ctx) {
@@ -233,6 +393,16 @@ public class ConnectionService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && intent.getAction() != null
+                && intent.getAction().startsWith("app.wasel.transfer.")
+                && intent.hasExtra("transferId")) {
+            String id = intent.getStringExtra("transferId");
+            if (ACTION_PAUSE.equals(intent.getAction())) pauseTransfer(this, id);
+            else if (ACTION_RESUME.equals(intent.getAction())) resumeTransfer(this, id);
+            else if (ACTION_CANCEL.equals(intent.getAction())) cancelTransfer(this, id);
+            scheduleQueuedUploads();
+            return START_STICKY;
+        }
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             prefs(this).edit().putBoolean("keep_connected", false).apply();
             if (SNAPSHOT.active) {
@@ -329,7 +499,7 @@ public class ConnectionService extends Service {
                 // Long-poll: returns instantly when the PC queues work,
                 // otherwise holds ~20s — screen off included, because
                 // this service + wake/wifi locks keep the CPU/network up.
-                org.json.JSONArray cmds = client.pollCommands(pairing, browseEnabled());
+                org.json.JSONArray cmds = client.pollCommands(pairing, browseEnabled(), wifiInfo(this));
                 lastPollOkAt = System.currentTimeMillis();
                 backoffMs = 1000;
                 if (cmds != null) {
@@ -383,6 +553,16 @@ public class ConnectionService extends Service {
         String saf = prefs.getString("saf_tree_uri", null);
         String dlSaf = prefs.getString("downloads_tree_uri", null);
         try {
+            // Control commands are always honored (they stop work, they
+            // never expose files), even with browsing consent OFF.
+            if ("control".equals(type)) {
+                String transferId = cmd.optString("transferId");
+                String action = cmd.optString("action");
+                if ("pause".equals(action)) pauseTransfer(this, transferId);
+                else if ("resume".equals(action)) resumeTransfer(this, transferId);
+                else if ("cancel".equals(action)) cancelTransfer(this, transferId);
+                return;
+            }
             if (!browseEnabled()) {
                 if ("list".equals(type) || "search".equals(type)) {
                     JSONObject res = new JSONObject();
@@ -392,6 +572,9 @@ public class ConnectionService extends Service {
                     client.postBrowseResult(pairing, id, res);
                 } else if ("thumb".equals(type)) {
                     client.postBlob(pairing, id, null, "browse_disabled");
+                } else if ("fetch".equals(type)) {
+                    client.postFetchError(pairing, cmd.optString("fetchId"),
+                            "browse_disabled");
                 }
                 return;
             }
@@ -421,6 +604,12 @@ public class ConnectionService extends Service {
                     break;
                 }
                 case "thumb": {
+                    if (SNAPSHOT.active) {
+                        // Yield the link to the transfer; the PC UI
+                        // retries and the tile fills in after.
+                        client.postBlob(pairing, id, null, "busy_transfer");
+                        break;
+                    }
                     try {
                         byte[] jpeg = PhoneFiles.thumbnail(this,
                                 cmd.optString("fileId"), saf, dlSaf,
@@ -432,16 +621,85 @@ public class ConnectionService extends Service {
                     }
                     break;
                 }
+                case "fetch": {
+                    // Explorer (WebDAV) read: stream the requested range.
+                    try {
+                        PhoneFiles.Opened opened = PhoneFiles.open(
+                                this, cmd.optString("fileId"), saf, dlSaf);
+                        long offset = cmd.optLong("fetchOffset", 0);
+                        long length = cmd.optLong("fetchLength", opened.size);
+                        if (offset < 0) offset = 0;
+                        if (offset + length > opened.size) {
+                            length = Math.max(0, opened.size - offset);
+                        }
+                        client.postFetchStream(pairing, cmd.optString("fetchId"),
+                                opened.uri, offset, length);
+                    } catch (Exception e) {
+                        try {
+                            client.postFetchError(pairing,
+                                    cmd.optString("fetchId"),
+                                    String.valueOf(e.getMessage()));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    break;
+                }
                 case "download": {
+                    String transferId = cmd.optString("transferId");
+                    if (transferId.isEmpty()) {
+                        transferId = "pull-" + UUID.randomUUID().toString();
+                    }
+                    PullItem pull = new PullItem();
+                    pull.fileId = cmd.optString("fileId");
+                    pull.name = cmd.optString("name", "ملف");
+                    pull.size = cmd.optLong("size", 0);
+                    pull.transferId = transferId;
+                    pull.relPath = cmd.optString("relPath", null);
+                    pull.groupId = cmd.optString("groupId", null);
+                    if (pull.relPath != null && pull.relPath.isEmpty()) pull.relPath = null;
+                    if (pull.groupId != null && pull.groupId.isEmpty()) pull.groupId = null;
+                    PULLS.put(transferId, pull);
+                    String ctl = CONTROLS.get(transferId);
+                    if ("cancel".equals(ctl)) {
+                        pull.state = "cancelled";
+                        recomputeSnapshot(); notifyTransfer();
+                        break;
+                    }
+                    if ("pause".equals(ctl)) {
+                        pull.state = "paused";
+                        recomputeSnapshot(); notifyTransfer();
+                        break;
+                    }
                     PhoneFiles.Opened opened = PhoneFiles.open(
-                            this, cmd.optString("fileId"), saf, dlSaf);
+                            this, pull.fileId, saf, dlSaf);
+                    pull.name = opened.name;
+                    pull.size = opened.size;
+                    pull.state = "active";
+                    recomputeSnapshot(); notifyTransfer();
                     setStatus("الكمبيوتر بينزّل: " + opened.name);
-                    String transferId = "pull-" + UUID.randomUUID().toString();
-                    uploadWithRetry(pairing, transferId, opened.name, opened.size,
-                            () -> getContentResolver().openInputStream(opened.uri),
-                            (sent, size, speed) -> setTransferStatus(
-                                    "الكمبيوتر بينزّل: " + opened.name, sent, size));
-                    setStatus("وصل للكمبيوتر: " + opened.name);
+                    final String tid = transferId;
+                    try {
+                        uploadWithRetry(pairing, transferId, opened.name, opened.size,
+                                opened.uri, pull.relPath, pull.groupId,
+                                (sent, size, speed) -> {
+                                    pull.sent = sent;
+                                    SNAPSHOT.speedBps = speed;
+                                    recomputeSnapshot();
+                                    notifyTransfer();
+                                    setTransferStatus("الكمبيوتر بينزّل: " + opened.name,
+                                            sent, size, tid);
+                                });
+                        pull.state = "done";
+                        pull.sent = pull.size;
+                        setStatus("وصل للكمبيوتر: " + opened.name);
+                    } catch (WaselClient.PausedException e) {
+                        pull.state = "paused";
+                        setStatus("النقل موقوف مؤقتًا: " + opened.name);
+                    } catch (WaselClient.CancelledException e) {
+                        pull.state = "cancelled";
+                        setStatus("اتلغى نقل: " + opened.name);
+                    }
+                    recomputeSnapshot(); notifyTransfer();
                     break;
                 }
                 default:
@@ -485,6 +743,12 @@ public class ConnectionService extends Service {
                 it.name = o.optString("name", "ملف");
                 it.size = o.optLong("size", -1);
                 it.transferId = o.optString("transferId");
+                it.relPath = o.optString("relPath", null);
+                it.groupId = o.optString("groupId", null);
+                if ("paused".equals(o.optString("state"))) {
+                    it.state = "paused";
+                    CONTROLS.put(it.transferId, "pause");
+                }
                 if (!it.uri.isEmpty() && !it.transferId.isEmpty()) {
                     QUEUE.put(it.transferId, it);
                 }
@@ -496,7 +760,8 @@ public class ConnectionService extends Service {
 
     private void scheduleQueuedUploads() {
         for (UploadItem it : new ArrayList<>(QUEUE.values())) {
-            if ("done".equals(it.state) || "failed".equals(it.state)) continue;
+            if ("done".equals(it.state) || "failed".equals(it.state)
+                    || "paused".equals(it.state) || "cancelled".equals(it.state)) continue;
             if (!ACTIVE_IDS.add(it.transferId)) continue;
             transferIo.execute(() -> runUpload(it));
         }
@@ -507,23 +772,31 @@ public class ConnectionService extends Service {
             WaselClient.Pairing pairing = loadPairing();
             if (pairing == null) throw new Exception("لسه ما فيش اقتران");
             android.net.Uri uri = android.net.Uri.parse(it.uri);
-            if (it.size < 0) it.size = materialize(it, uri);
+            if (it.size < 0) {
+                it.size = materialize(it, uri);
+                uri = android.net.Uri.parse(it.uri);
+            }
             it.state = "sending";
             recomputeSnapshot(); notifyTransfer();
-            final long started = System.nanoTime();
-            final long[] prev = {0};
             uploadWithRetry(pairing, it.transferId, it.name, it.size,
-                    () -> getContentResolver().openInputStream(uri),
+                    uri, it.relPath, it.groupId,
                     (sent, size, speed) -> {
                         it.sent = sent;
                         SNAPSHOT.speedBps = speed;
                         recomputeSnapshot();
                         notifyTransfer();
-                        setTransferStatus("بيتنقل للكمبيوتر: " + it.name, sent, size);
+                        setTransferStatus("بيتنقل للكمبيوتر: " + it.name,
+                                sent, size, it.transferId);
                     });
             it.state = "done";
             it.sent = it.size;
             setStatus("وصل للكمبيوتر: " + it.name);
+        } catch (WaselClient.PausedException e) {
+            it.state = "paused";
+            setStatus("النقل موقوف مؤقتًا: " + it.name + " — هيكمّل من حيث وقف");
+        } catch (WaselClient.CancelledException e) {
+            it.state = "cancelled";
+            setStatus("اتلغى نقل: " + it.name);
         } catch (Exception e) {
             it.state = "failed";
             it.error = String.valueOf(e.getMessage());
@@ -552,16 +825,20 @@ public class ConnectionService extends Service {
 
     /**
      * Upload with automatic resume/reconnect: a doze/network blip
-     * mid-transfer retries with backoff and resumes from the offset
-     * the PC already has (uploadState), instead of failing.
+     * mid-transfer retries with backoff and resumes from the ranges
+     * the PC already has, instead of failing. Large files use parallel
+     * range streams; pause/cancel stop immediately and never retry.
      */
     private void uploadWithRetry(WaselClient.Pairing pairing, String transferId,
-                                 String name, long size,
-                                 WaselClient.InputStreamFactory streams,
+                                 String name, long size, android.net.Uri uri,
+                                 String relPath, String groupId,
                                  WaselClient.Progress progress) throws Exception {
         Exception last = null;
         long[] delays = {0, 2000, 5000, 10000, 20000, 30000};
         for (long delay : delays) {
+            String ctl = CONTROLS.get(transferId);
+            if ("pause".equals(ctl)) throw new WaselClient.PausedException();
+            if ("cancel".equals(ctl)) throw new WaselClient.CancelledException();
             if (delay > 0) {
                 sleep(delay);
                 String r = client.hello(pairing);
@@ -569,8 +846,17 @@ public class ConnectionService extends Service {
                 savePairing(pairing);
             }
             try {
-                client.upload(pairing, transferId, name, size, streams, progress);
+                if (WaselClient.shouldParallel(size)) {
+                    client.uploadParallel(pairing, transferId, name, size, uri,
+                            progress, controlFor(transferId), relPath, groupId);
+                } else {
+                    client.upload(pairing, transferId, name, size,
+                            () -> getContentResolver().openInputStream(uri),
+                            progress, controlFor(transferId), relPath, groupId);
+                }
                 return;
+            } catch (WaselClient.PausedException | WaselClient.CancelledException e) {
+                throw e;
             } catch (Exception e) {
                 if (WaselClient.isFingerprintMismatch(e)) throw e;
                 last = e;
@@ -580,7 +866,7 @@ public class ConnectionService extends Service {
     }
 
     private long lastTransferNotifAt;
-    private void setTransferStatus(String text, long sent, long size) {
+    private void setTransferStatus(String text, long sent, long size, String transferId) {
         long now = System.currentTimeMillis();
         if (now - lastTransferNotifAt < 1200 && sent < size) return;
         lastTransferNotifAt = now;
@@ -588,7 +874,7 @@ public class ConnectionService extends Service {
                 + " — هيكمّل حتى والشاشة مقفولة";
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) {
-            Notification.Builder b = notificationBuilder(statusText);
+            Notification.Builder b = notificationBuilder(statusText, transferId);
             if (size > 0) b.setProgress(1000,
                     (int) Math.min(1000, sent * 1000 / size), false);
             nm.notify(NOTIF_ID, b.build());
@@ -612,6 +898,10 @@ public class ConnectionService extends Service {
     }
 
     private Notification.Builder notificationBuilder(String text) {
+        return notificationBuilder(text, null);
+    }
+
+    private Notification.Builder notificationBuilder(String text, String transferId) {
         Intent open = new Intent(this, MainActivity.class);
         PendingIntent openPi = PendingIntent.getActivity(this, 0, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
@@ -622,14 +912,30 @@ public class ConnectionService extends Service {
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL)
                 : new Notification.Builder(this);
-        return b.setSmallIcon(R.drawable.ic_logo)
+        b.setSmallIcon(R.drawable.ic_logo)
                 .setContentTitle("واصل")
                 .setContentText(text)
                 .setStyle(new Notification.BigTextStyle().bigText(text))
                 .setContentIntent(openPi)
                 .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .addAction(0, "إيقاف الاتصال", stopPi);
+                .setOnlyAlertOnce(true);
+        if (transferId != null) {
+            boolean paused = "pause".equals(CONTROLS.get(transferId));
+            b.addAction(0, paused ? "استئناف" : "إيقاف مؤقت",
+                    transferAction(paused ? ACTION_RESUME : ACTION_PAUSE, transferId, 2));
+            b.addAction(0, "إلغاء النقل",
+                    transferAction(ACTION_CANCEL, transferId, 3));
+        }
+        b.addAction(0, "إيقاف الاتصال", stopPi);
+        return b;
+    }
+
+    private PendingIntent transferAction(String action, String transferId, int code) {
+        Intent i = new Intent(this, ConnectionService.class)
+                .setAction(action)
+                .putExtra("transferId", transferId);
+        return PendingIntent.getService(this, code, i,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
     private void setStatus(String text) {

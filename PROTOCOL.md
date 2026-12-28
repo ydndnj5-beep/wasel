@@ -114,6 +114,45 @@ optional SAF folder tree. Entries carry opaque ids
 never filesystem paths, so traversal is impossible by construction.
 With consent OFF the phone refuses every command (`browse_disabled`).
 
+
+## Parallel ranges, folder transfer, pause/cancel, Explorer (v1.6.0)
+
+- **Parallel range upload**: files ≥8 MiB upload as 4 MiB chunks over
+  4 parallel TLS streams (`X-Range-Start`/`X-Range-End` on
+  `POST /v1/upload`). The PC preallocates the `.part`, writes each
+  chunk at its offset, and tracks merged covered ranges;
+  `GET /v1/upload-state` returns `{received, ranges, state, complete}`
+  so resume (after pause, doze, or a dropped stream) sends only the
+  missing ranges. Chunks are idempotent.
+- **Folder transfer**: dashboard download items may be folders; the PC
+  expands them recursively (breadth-first, all pages), creates a group
+  transfer row (file count/total/progress), and queues one download
+  command per file carrying `transferId`, `relPath` and `groupId`.
+  The phone echoes `X-Rel-Path`/`X-Group-Id` on upload; the PC
+  sanitizes the relative path (no `..`, drive, or illegal characters)
+  and recreates the structure under a numbered-once group root.
+  Empty folders are created too.
+- **Pause/resume/cancel**: dashboard `POST /v1/transfer/control`
+  {id, action} sets a control flag checked by upload streams (~200 ms),
+  purges queued download commands on cancel, and sends the phone a
+  `control` command; resume re-queues pull downloads with the same
+  transfer id. The phone reports its own pause/cancel via
+  `POST /v1/transfer-state`. Pause keeps the `.part`; cancel deletes
+  it. States: active/paused/cancelled/done/failed/preparing.
+- **Speed diagnostic**: the phone reports Wi-Fi frequency/link speed/
+  RSSI in the poll body; the dashboard status exposes `speed`
+  {band, linkMbps, rssi, lastSpeedBps, advice} with plain Arabic
+  guidance (2.4 GHz ceiling vs 5 GHz). Thumbnails yield (503 / phone
+  `busy_transfer`) while a transfer is actively progressing.
+- **Explorer WebDAV**: read-only WebDAV on 127.0.0.1:47824 under
+  `/dav-<random-token>/` (OPTIONS/PROPFIND/GET/HEAD, byte ranges).
+  Listings resolve by display name inside the virtual tree; file reads
+  queue a `fetch` command and the phone streams the range back via
+  `POST /v1/phone/fetch-stream?id=…`, relayed without whole-file
+  buffering. Loopback bind + token path + phone consent gate;
+  writes return 405. Windows' redirector default 50 MB file limit
+  applies in Explorer; in-app download has no such limit.
+
 ## In-app updates (v1.1+)
 
 Both apps check a small JSON manifest at the embedded stable HTTPS URL

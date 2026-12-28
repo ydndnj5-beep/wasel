@@ -79,3 +79,74 @@ func TestPhoneStateOf(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeRangeParallelCoverage(t *testing.T) {
+	var ranges [][2]int64
+	var covered int64
+	ranges, covered = mergeRange(ranges, 0, 100)
+	ranges, covered = mergeRange(ranges, 200, 300)
+	if covered != 200 {
+		t.Fatalf("covered=%d want 200", covered)
+	}
+	// Duplicate chunk retry must not double-count.
+	ranges, covered = mergeRange(ranges, 0, 100)
+	if covered != 200 {
+		t.Fatalf("duplicate chunk double-counted: %d", covered)
+	}
+	ranges, covered = mergeRange(ranges, 100, 200)
+	if covered != 300 || len(ranges) != 1 {
+		t.Fatalf("merged covered=%d ranges=%v", covered, ranges)
+	}
+}
+
+func TestSanitizeRelPath(t *testing.T) {
+	if got := sanitizeRelPath("صور/2026/أ.jpg"); got != "صور/2026/أ.jpg" {
+		t.Fatalf("valid rel path rejected: %q", got)
+	}
+	for _, bad := range []string{"../evil", "a/../../b", "a//b", "/abs", "a:b", "a|b", "", ".", "a/./b"} {
+		if got := sanitizeRelPath(bad); got != "" {
+			t.Errorf("bad rel path %q accepted as %q", bad, got)
+		}
+	}
+}
+
+func TestParseRange(t *testing.T) {
+	cases := []struct {
+		hdr        string
+		start, end int64
+		ok         bool
+	}{
+		{"bytes=0-99", 0, 99, true},
+		{"bytes=100-", 100, 999, true},
+		{"bytes=-50", 950, 999, true},
+		{"bytes=900-5000", 900, 999, true},
+		{"bytes=1000-", 0, 0, false},
+		{"bytes=0-1,5-6", 0, 0, false},
+		{"items=0-1", 0, 0, false},
+	}
+	for _, c := range cases {
+		s, e, ok := parseRange(c.hdr, 1000)
+		if ok != c.ok || (ok && (s != c.start || e != c.end)) {
+			t.Errorf("parseRange(%q) = %d,%d,%v want %d,%d,%v", c.hdr, s, e, ok, c.start, c.end, c.ok)
+		}
+	}
+}
+
+func TestDavDisplayNameDuplicates(t *testing.T) {
+	entries := []phoneEntry{{Name: "a.jpg"}, {Name: "b.jpg"}, {Name: "a.jpg"}, {Name: "a.jpg"}}
+	want := []string{"a.jpg", "b.jpg", "a (2).jpg", "a (3).jpg"}
+	for i := range entries {
+		if got := davDisplayName(entries, i); got != want[i] {
+			t.Errorf("davDisplayName(%d)=%q want %q", i, got, want[i])
+		}
+	}
+}
+
+func TestSpeedDiagBands(t *testing.T) {
+	if d := speedDiag(wifiInfo{FreqMHz: 2437, LinkMbps: 72, RSSI: -60}, 4<<20); d["band"] != "2.4GHz" {
+		t.Fatalf("2.4GHz not detected: %v", d)
+	}
+	if d := speedDiag(wifiInfo{FreqMHz: 5200, LinkMbps: 866, RSSI: -50}, 40<<20); d["band"] != "5GHz" {
+		t.Fatalf("5GHz not detected: %v", d)
+	}
+}

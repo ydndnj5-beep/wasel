@@ -28,15 +28,22 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
+// mkdirAllJoin creates root/parts... (parts already sanitized).
+func mkdirAllJoin(root string, parts []string) error {
+	return os.MkdirAll(filepath.Join(append([]string{root}, parts...)...), 0o755)
+}
+
 type phoneCommand struct {
 	ID      string `json:"id"`
-	Type    string `json:"type"` // list | search | thumb | download
+	Type    string `json:"type"` // list | search | thumb | download | control | fetch
 	Path    string `json:"path,omitempty"`
 	FileID  string `json:"fileId,omitempty"`
 	Name    string `json:"name,omitempty"`
@@ -46,6 +53,16 @@ type phoneCommand struct {
 	Query   string `json:"query,omitempty"`
 	Variant string `json:"variant,omitempty"` // thumb | preview
 	Refresh bool   `json:"refresh,omitempty"`
+	// v1.6.0: stable transfer identity for pull downloads (pause /
+	// resume / cancel + folder structure), control actions, and
+	// Explorer fetch streaming with byte ranges.
+	TransferID  string `json:"transferId,omitempty"`
+	RelPath     string `json:"relPath,omitempty"`
+	GroupID     string `json:"groupId,omitempty"`
+	Action      string `json:"action,omitempty"` // pause | resume | cancel
+	FetchID     string `json:"fetchId,omitempty"`
+	FetchOffset int64  `json:"fetchOffset,omitempty"`
+	FetchLength int64  `json:"fetchLength,omitempty"`
 }
 
 type phoneEntry struct {
@@ -162,12 +179,27 @@ func (s *server) handlePhoneList(w http.ResponseWriter, r *http.Request) {
 	}
 	var req listRequest
 	_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req)
+	res, state, errText := s.requestPhoneList(req)
+	if state != "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": false, "state": state, "error": errText,
+		})
+		return
+	}
+	writeListResult(w, res)
+}
+
+// requestPhoneList is the shared list/search core used by the
+// dashboard, folder-transfer expansion and the Explorer WebDAV proxy.
+// It returns (result, "", "") on a phone answer (which may itself be
+// an ok:false consent/permission result), or ("", state, arabicError)
+// when the phone is unreachable/waking.
+func (s *server) requestPhoneList(req listRequest) (phoneListResult, string, string) {
 	if req.Path == "" {
 		req.Path = "root"
 	}
 	if len(req.Path) > 512 || strings.Contains(req.Path, "\x00") || len(req.Query) > 200 {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "bad path"})
-		return
+		return phoneListResult{}, "error", "bad path"
 	}
 	if req.Limit <= 0 || req.Limit > 300 {
 		req.Limit = 120
@@ -182,17 +214,13 @@ func (s *server) handlePhoneList(w http.ResponseWriter, r *http.Request) {
 		if c, ok := s.browse.listCache[cacheKey]; ok && time.Since(c.at) < 20*time.Second {
 			res := c.res
 			s.mu.Unlock()
-			writeListResult(w, res)
-			return
+			return res, "", ""
 		}
 	}
 	if !s.phoneConnectedLocked() {
 		s.mu.Unlock()
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": false, "state": "disconnected",
-			"error": "الموبايل مش متصل دلوقتي. افتح تطبيق واصل على الموبايل وخلي الجهازين على نفس الواي فاي، وفعّل «إبقاء الاتصال» عشان يفضل متصل حتى والشاشة مقفولة.",
-		})
-		return
+		return phoneListResult{}, "disconnected",
+			"الموبايل مش متصل دلوقتي. افتح تطبيق واصل على الموبايل وخلي الجهازين على نفس الواي فاي، وفعّل «إبقاء الاتصال» عشان يفضل متصل حتى والشاشة مقفولة."
 	}
 	s.browse.seq++
 	id := fmt.Sprintf("cmd-%d", s.browse.seq)
@@ -228,12 +256,10 @@ func (s *server) handlePhoneList(w http.ResponseWriter, r *http.Request) {
 			s.browse.listCache[cacheKey] = cachedList{at: time.Now(), res: res}
 			s.mu.Unlock()
 		}
-		writeListResult(w, res)
+		return res, "", ""
 	case <-time.After(40 * time.Second):
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": false, "state": "waking",
-			"error": "التلفون نايم أو بيصحى دلوقتي (الشاشة مقفولة). سيبه ثواني ودوس «تحديث» — الاتصال بيرجع لوحده من غير ما تفتح التطبيق، بشرط «إبقاء الاتصال» وإذن الإشعارات والبطارية بدون قيود مفعّلين على الموبايل.",
-		})
+		return phoneListResult{}, "waking",
+			"التلفون نايم أو بيصحى دلوقتي (الشاشة مقفولة). سيبه ثواني ودوس «تحديث» — الاتصال بيرجع لوحده من غير ما تفتح التطبيق، بشرط «إبقاء الاتصال» وإذن الإشعارات والبطارية بدون قيود مفعّلين على الموبايل."
 	}
 }
 
@@ -289,6 +315,14 @@ func (s *server) handlePhoneThumb(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "phone disconnected", http.StatusServiceUnavailable)
 		return
 	}
+	if s.activeTransferLocked() {
+		// Thumbnails yield while a file is transferring so browse
+		// traffic never steals bandwidth from the transfer (the UI
+		// retries with backoff and the tile fills in after).
+		s.mu.Unlock()
+		http.Error(w, "transfer in progress", http.StatusServiceUnavailable)
+		return
+	}
 	s.browse.seq++
 	id := fmt.Sprintf("cmd-%d", s.browse.seq)
 	ch := make(chan blobResult, 1)
@@ -340,9 +374,11 @@ func serveJPEG(w http.ResponseWriter, data []byte) {
 	_, _ = w.Write(data)
 }
 
-// handlePhoneDownload queues download commands for the selected files;
-// the phone streams each through the resumable upload endpoint, so
-// progress and arrival show in the normal transfer lists.
+// handlePhoneDownload queues downloads for the selected files AND
+// folders. A transfer row is created immediately for every item (so
+// the UI shows a stable row with pause/cancel from the first moment),
+// then the phone streams each file through the upload endpoint.
+// Folders expand recursively in the background, preserving structure.
 func (s *server) handlePhoneDownload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
@@ -350,9 +386,10 @@ func (s *server) handlePhoneDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Items []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-			Size int64  `json:"size"`
+			ID    string `json:"id"`
+			Name  string `json:"name"`
+			Size  int64  `json:"size"`
+			IsDir bool   `json:"isDir"`
 		} `json:"items"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req); err != nil || len(req.Items) == 0 {
@@ -363,21 +400,155 @@ func (s *server) handlePhoneDownload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "too many items"})
 		return
 	}
-	s.mu.Lock()
 	queued := 0
+	type folderJob struct{ groupID, pathID, name string }
+	var folders []folderJob
+	s.mu.Lock()
 	for _, it := range req.Items {
 		if it.ID == "" || len(it.ID) > 1024 || strings.Contains(it.ID, "\x00") {
 			continue
 		}
+		name := it.Name
+		if name == "" {
+			name = "ملف"
+		}
+		if it.IsDir {
+			groupID := "group-" + newToken()[:16]
+			g := s.getOrCreateTransferLocked(groupID)
+			g.Name = name
+			g.Kind = "group"
+			g.State = "preparing"
+			g.Device = s.lastPhone
+			g.UpdatedAt = time.Now().Unix()
+			folders = append(folders, folderJob{groupID, it.ID, name})
+			queued++
+			continue
+		}
+		transferID := "pull-" + newToken()[:16]
+		t := s.getOrCreateTransferLocked(transferID)
+		t.Name = name
+		t.Total = it.Size
+		t.Device = s.lastPhone
+		t.State = "active"
+		t.source = "pull"
+		t.fileID = it.ID
+		t.UpdatedAt = time.Now().Unix()
 		s.browse.seq++
 		s.enqueueLocked(phoneCommand{
 			ID: fmt.Sprintf("cmd-%d", s.browse.seq), Type: "download",
-			FileID: it.ID, Name: it.Name, Size: it.Size,
+			FileID: it.ID, Name: name, Size: it.Size, TransferID: transferID,
 		})
 		queued++
 	}
 	s.mu.Unlock()
+	for _, job := range folders {
+		go s.expandFolder(job.groupID, job.pathID, job.name)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "queued": queued})
+}
+
+// expandFolder walks a phone folder recursively (breadth-first, every
+// page), creating a child transfer + download command per file with
+// its relative path, so the folder arrives with its structure intact.
+// Empty folders are created too. Pause/cancel of the group stops the
+// walk and the queued children.
+func (s *server) expandFolder(groupID, rootPathID, rootName string) {
+	type dirJob struct {
+		pathID string
+		rel    string
+		depth  int
+	}
+	queue := []dirJob{{rootPathID, rootName, 0}}
+	visited := map[string]bool{}
+	files := 0
+	for len(queue) > 0 {
+		if s.controlOf(groupID) != "" {
+			return
+		}
+		job := queue[0]
+		queue = queue[1:]
+		if visited[job.pathID] || job.depth > 32 {
+			continue
+		}
+		visited[job.pathID] = true
+		// Create the directory itself (covers empty folders).
+		if rel := sanitizeRelPath(job.rel); rel != "" {
+			parts := strings.Split(rel, "/")
+			s.mu.Lock()
+			root := s.groupRootLocked(groupID, parts[0])
+			s.mu.Unlock()
+			_ = mkdirAllJoin(root, parts[1:])
+		}
+		offset := 0
+		for {
+			if s.controlOf(groupID) != "" {
+				return
+			}
+			res, state, errText := s.requestPhoneList(listRequest{
+				Path: job.pathID, Offset: offset, Limit: 300,
+			})
+			if state != "" || !res.OK {
+				msg := errText
+				if msg == "" {
+					if t, ok := browseErrorText[res.Error]; ok {
+						msg = t[1]
+					} else {
+						msg = "تعذر قراءة المجلد من الموبايل"
+					}
+				}
+				s.failTransfer(groupID, msg)
+				return
+			}
+			s.mu.Lock()
+			for _, e := range res.Entries {
+				rel := job.rel + "/" + e.Name
+				if e.IsDir {
+					queue = append(queue, dirJob{e.ID, rel, job.depth + 1})
+					continue
+				}
+				if files >= 10000 {
+					continue
+				}
+				files++
+				transferID := "pull-" + newToken()[:16]
+				t := s.getOrCreateTransferLocked(transferID)
+				t.Name = e.Name
+				t.Total = e.Size
+				t.Device = s.lastPhone
+				t.State = "active"
+				t.source = "pull"
+				t.fileID = e.ID
+				t.GroupID = groupID
+				t.RelPath = rel
+				t.UpdatedAt = time.Now().Unix()
+				s.browse.seq++
+				s.enqueueLocked(phoneCommand{
+					ID: fmt.Sprintf("cmd-%d", s.browse.seq), Type: "download",
+					FileID: e.ID, Name: e.Name, Size: e.Size,
+					TransferID: transferID, RelPath: rel, GroupID: groupID,
+				})
+			}
+			if g := s.transfers[groupID]; g != nil && g.State == "preparing" && len(queue) == 0 {
+				g.State = "active"
+			}
+			s.updateGroupLocked(groupID)
+			s.mu.Unlock()
+			offset += len(res.Entries)
+			if len(res.Entries) == 0 || offset >= res.Total {
+				break
+			}
+		}
+	}
+	s.mu.Lock()
+	if g := s.transfers[groupID]; g != nil {
+		if g.State == "preparing" {
+			// Empty folder: structure created, nothing to transfer.
+			g.Done = true
+			g.State = "done"
+		}
+		s.updateGroupLocked(groupID)
+	}
+	s.mu.Unlock()
 }
 
 // --- phone side (pairing token + pinned TLS) -------------------------------
@@ -394,8 +565,19 @@ func (s *server) handlePhonePoll(w http.ResponseWriter, r *http.Request) {
 	s.touchPhone(r)
 	var req struct {
 		BrowseEnabled bool `json:"browseEnabled"`
+		Wifi          *struct {
+			FreqMHz  int `json:"freqMHz"`
+			LinkMbps int `json:"linkMbps"`
+			RSSI     int `json:"rssi"`
+		} `json:"wifi"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req)
+	if req.Wifi != nil {
+		s.mu.Lock()
+		s.wifi = wifiInfo{FreqMHz: req.Wifi.FreqMHz, LinkMbps: req.Wifi.LinkMbps,
+			RSSI: req.Wifi.RSSI, At: time.Now().Unix()}
+		s.mu.Unlock()
+	}
 
 	deadline := time.Now().Add(20 * time.Second)
 	for {

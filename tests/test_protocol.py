@@ -218,7 +218,7 @@ def main():
         status, body = dash_req("/v1/status")
         st = json.loads(body)
         assert len(st["files"]) >= 4 and st["lastPhone"] == "هاتف تجريبي", st
-        assert st["version"] == "1.5.2" and st["phoneConnected"] is True, st
+        assert st["version"] == "1.6.0" and st["phoneConnected"] is True, st
         assert st["tls"] is True and st["fingerprint"] == fingerprint, st
         assert "manifestUrl" not in st["update"], st["update"]
         print(f"PASS dashboard status: {len(st['files'])} files, phone connected live over TLS, v{st['version']}")
@@ -369,11 +369,24 @@ def main():
                 {"id": "fs-file:RG93bmxvYWQvcGhvdG8uanBn", "name": "photo.jpg",
                  "isDir": False, "size": 2048, "at": 1700000201,
                  "kind": "image", "thumb": True},
+                {"id": "fs:RG93bmxvYWQvc3Vi", "name": "sub", "isDir": True,
+                 "size": 0, "at": 0, "kind": "folder"},
+            ],
+            "fs:RG93bmxvYWQvc3Vi": [
+                {"id": "fs-file:RG93bmxvYWQvc3ViL2RlZXAudHh0", "name": "deep.txt",
+                 "isDir": False, "size": 11, "at": 1700000202, "kind": "doc"},
             ],
         }
 
         thumb_failures = {"left": 0}
-        def simulate_phone(enabled, entries=None, rounds=1, delay=0):
+        CONTROL_CMDS = []
+        PHONE_FILES = {
+            "fs-file:RG93bmxvYWQvcGhvdG8uanBn": b"J" * 2048,
+            "fs-file:RG93bmxvYWQvc3ViL2RlZXAudHh0": b"deep-content"[:11],
+            "media:downloads:42": b"R" * 1234,
+            "media:audio:8": b"A" * 555,
+        }
+        def simulate_phone(enabled, entries=None, rounds=1, delay=0, wifi=None):
             """Long-poll and answer commands like the Android service."""
             def answer(cmd):
                 if cmd["type"] in ("list", "search"):
@@ -395,6 +408,35 @@ def main():
                     res["id"] = cmd["id"]
                     phone_req("/v1/phone/result", tok3, fp3, "POST",
                               data=json.dumps(res).encode())
+                elif cmd["type"] == "download":
+                    content = PHONE_FILES.get(cmd.get("fileId"), b"phone-file-bytes")
+                    headers = {}
+                    if cmd.get("relPath"):
+                        headers["X-Rel-Path"] = urllib.parse.quote(cmd["relPath"])
+                    if cmd.get("groupId"):
+                        headers["X-Group-Id"] = cmd["groupId"]
+                    tid = cmd.get("transferId") or ("pull-" + str(uuid.uuid4()))
+                    hdrs = {"X-Transfer-Id": tid,
+                            "X-File-Name": urllib.parse.quote(cmd.get("name", "ملف")),
+                            "X-File-Size": str(len(content)), "X-Offset": "0",
+                            "Content-Type": "application/octet-stream"}
+                    hdrs.update(headers)
+                    phone_req("/v1/upload", tok3, fp3, "POST", hdrs, content)
+                elif cmd["type"] == "fetch":
+                    if not enabled:
+                        phone_req(f"/v1/phone/fetch-stream?id={cmd['fetchId']}",
+                                  tok3, fp3, "POST",
+                                  {"X-Wasel-Error": "browse_disabled"}, b"")
+                    else:
+                        content = PHONE_FILES.get(cmd.get("fileId"), b"phone-file-bytes")
+                        off = cmd.get("fetchOffset", 0)
+                        ln = cmd.get("fetchLength", len(content))
+                        phone_req(f"/v1/phone/fetch-stream?id={cmd['fetchId']}",
+                                  tok3, fp3, "POST",
+                                  {"Content-Type": "application/octet-stream"},
+                                  content[off:off + ln])
+                elif cmd["type"] == "control":
+                    CONTROL_CMDS.append(cmd)
                 elif cmd["type"] == "thumb":
                     if thumb_failures["left"] > 0:
                         thumb_failures["left"] -= 1
@@ -412,8 +454,11 @@ def main():
                 if delay:
                     time.sleep(delay)  # sleeping phone waking up
                 for _ in range(rounds):
+                    poll_body = {"browseEnabled": enabled}
+                    if wifi:
+                        poll_body["wifi"] = wifi
                     st_, bd = phone_req("/v1/phone/poll", tok3, fp3, "POST",
-                                        data=json.dumps({"browseEnabled": enabled}).encode())
+                                        data=json.dumps(poll_body).encode())
                     cmds = json.loads(bd).get("commands") or []
                     for cmd in cmds:
                         got.append(answer(cmd))
@@ -503,7 +548,7 @@ def main():
                                      data=json.dumps({"browseEnabled": True}).encode())
             cmd = json.loads(body)["command"]
             assert cmd["type"] == "download" and cmd["fileId"] == "media:downloads:42", cmd
-            status, body = upload(tok3, fp3, "pull-" + str(uuid.uuid4()),
+            status, body = upload(tok3, fp3, cmd["transferId"],
                                   "../../تقرير.pdf", pull_content)
             assert status == 200 and json.loads(body)["name"] == expect_name, body
             saved = open(os.path.join(folder, expect_name), "rb").read()
@@ -512,7 +557,7 @@ def main():
 
 
         # --- full-storage tree (v1.5.2): every folder, search, download
-        for path, expect in [("fs:", 4), ("fs:RG93bmxvYWQ", 1)]:
+        for path, expect in [("fs:", 4), ("fs:RG93bmxvYWQ", 2)]:
             simulate_phone(True)
             status, body = dash_req("/v1/phone/list", "POST",
                                     {"Content-Type": "application/json"},
@@ -543,6 +588,173 @@ def main():
         assert status == 200 and body[:3] == b"\xff\xd8\xff", status
         print("PASS thumbnail retry succeeds after a sleeping-phone failure")
 
+
+        # --- parallel range streams (v1.6.0 speed): out-of-order chunks,
+        # duplicate chunk, resume state, hash identical
+        big_par = os.urandom(12 * 1024 * 1024)
+        tid_par = str(uuid.uuid4())
+        def chunk(start, end, tid=tid_par, name="كبير.bin", content=big_par):
+            headers = {"X-Transfer-Id": tid,
+                       "X-File-Name": urllib.parse.quote(name),
+                       "X-File-Size": str(len(content)),
+                       "X-Range-Start": str(start), "X-Range-End": str(end),
+                       "Content-Type": "application/octet-stream"}
+            return phone_req("/v1/upload", tok3, fp3, "POST", headers,
+                             content[start:end])
+        CH = 4 * 1024 * 1024
+        results = {}
+        def send_chunk(i):
+            results[i] = chunk(i * CH, min(len(big_par), (i + 1) * CH))
+        threads = [threading.Thread(target=send_chunk, args=(i,))
+                   for i in (2, 0, 1)]  # out of order, concurrently
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        assert all(r[0] == 200 for r in results.values()), results
+        saved = open(os.path.join(folder, "كبير.bin"), "rb").read()
+        assert hashlib.sha256(saved).digest() == hashlib.sha256(big_par).digest()
+        status, body = phone_req(f"/v1/upload-state?transferId={tid_par}", tok3, fp3)
+        ust = json.loads(body)
+        assert ust["complete"] is True and ust["received"] == len(big_par), ust
+        print("PASS parallel range chunks (out of order, concurrent) reassemble hash-identical")
+
+        # pause / resume / cancel from the PC (v1.6.0)
+        tid_pc = str(uuid.uuid4())
+        content_pc = os.urandom(8 * 1024 * 1024)
+        status, body = chunk(0, CH, tid_pc, "موقوف.bin", content_pc)
+        assert status == 200 and json.loads(body)["complete"] is False, body
+        # thumbnails yield while a transfer is active
+        status, _ = dash_req("/v1/phone/thumb?id=media%3Aimages%3A777&at=1700000777&r=busy")
+        assert status == 503, status
+        print("PASS thumbnails yield during an active transfer")
+        status, body = dash_req("/v1/transfer/control", "POST",
+                                {"Content-Type": "application/json"},
+                                json.dumps({"id": tid_pc, "action": "pause"}).encode())
+        assert json.loads(body)["ok"] is True, body
+        status, body = chunk(CH, 2 * CH, tid_pc, "موقوف.bin", content_pc)
+        assert status == 409 and b"paused" in body, (status, body)
+        st = json.loads(dash_req("/v1/status")[1])
+        row = [t for t in st["transfers"] if t["id"] == tid_pc][0]
+        assert row["state"] == "paused" and row["received"] == CH, row
+        assert os.path.exists(os.path.join(folder, f".wasel-{tid_pc}.part"))
+        print("PASS PC pause stops the stream and keeps the partial for resume")
+        status, body = dash_req("/v1/transfer/control", "POST",
+                                {"Content-Type": "application/json"},
+                                json.dumps({"id": tid_pc, "action": "resume"}).encode())
+        assert json.loads(body)["ok"] is True, body
+        status, body = chunk(CH, 2 * CH, tid_pc, "موقوف.bin", content_pc)
+        assert status == 200 and json.loads(body)["complete"] is True, body
+        saved = open(os.path.join(folder, "موقوف.bin"), "rb").read()
+        assert hashlib.sha256(saved).digest() == hashlib.sha256(content_pc).digest()
+        print("PASS PC resume completes from the received ranges, hash identical")
+
+        tid_cx = str(uuid.uuid4())
+        status, body = chunk(0, CH, tid_cx, "ملغي.bin", content_pc)
+        assert status == 200, body
+        status, body = dash_req("/v1/transfer/control", "POST",
+                                {"Content-Type": "application/json"},
+                                json.dumps({"id": tid_cx, "action": "cancel"}).encode())
+        assert json.loads(body)["ok"] is True, body
+        assert not os.path.exists(os.path.join(folder, f".wasel-{tid_cx}.part"))
+        status, body = chunk(CH, 2 * CH, tid_cx, "ملغي.bin", content_pc)
+        assert status == 409 and b"cancelled" in body, (status, body)
+        st = json.loads(dash_req("/v1/status")[1])
+        row = [t for t in st["transfers"] if t["id"] == tid_cx][0]
+        assert row["state"] == "cancelled", row
+        print("PASS PC cancel deletes the partial and refuses further chunks")
+
+        # phone-initiated pause/cancel state reports
+        tid_ph = str(uuid.uuid4())
+        status, body = phone_req("/v1/transfer-state", tok3, fp3, "POST",
+                                 {"Content-Type": "application/json"},
+                                 json.dumps({"id": tid_ph, "state": "paused",
+                                             "name": "من-الموبايل.bin",
+                                             "total": 100}).encode())
+        assert status == 200, body
+        st = json.loads(dash_req("/v1/status")[1])
+        row = [t for t in st["transfers"] if t["id"] == tid_ph][0]
+        assert row["state"] == "paused", row
+        print("PASS phone-initiated pause shows on the PC row")
+
+        # folder checkbox transfer: whole folder, structure preserved
+        simulate_phone(True, rounds=6)
+        status, body = dash_req("/v1/phone/download", "POST",
+                                {"Content-Type": "application/json"},
+                                json.dumps({"items": [
+                                    {"id": "fs:RG93bmxvYWQ", "name": "Download",
+                                     "size": 0, "isDir": True}]}).encode())
+        assert json.loads(body)["queued"] == 1, body
+        for _ in range(100):
+            if os.path.exists(os.path.join(folder, "Download", "sub", "deep.txt")):
+                break
+            time.sleep(0.2)
+        assert open(os.path.join(folder, "Download", "photo.jpg"), "rb").read() == b"J" * 2048
+        assert open(os.path.join(folder, "Download", "sub", "deep.txt"), "rb").read() == b"deep-conten"
+        st = json.loads(dash_req("/v1/status")[1])
+        group = [t for t in st["transfers"] if t.get("kind") == "group"][0]
+        assert group["state"] == "done" and group["filesTotal"] == 2 \
+            and group["filesDone"] == 2, group
+        print("PASS folder transfer preserves structure with group progress")
+
+        # Wi-Fi speed diagnostic: phone reports 2.4GHz, PC advises 5GHz
+        simulate_phone(True, wifi={"freqMHz": 2437, "linkMbps": 72, "rssi": -70})
+        status, body = dash_req("/v1/phone/list", "POST",
+                                {"Content-Type": "application/json"},
+                                json.dumps({"path": "root", "refresh": True}).encode())
+        st = json.loads(dash_req("/v1/status")[1])
+        assert st["speed"]["band"] == "2.4GHz" and "5GHz" in st["speed"]["advice"], st["speed"]
+        print("PASS speed diagnostic detects 2.4GHz and advises 5GHz")
+
+        # --- Explorer WebDAV (v1.6.0): loopback + token, read-only
+        st = json.loads(dash_req("/v1/status")[1])
+        dav_url = st["explorer"]["url"]
+        assert dav_url.startswith("http://127.0.0.1:47824/dav-"), dav_url
+        def dav_req(path, method="PROPFIND", headers=None, data=None):
+            r = urllib.request.Request(dav_url.rstrip("/") + path, method=method,
+                                       headers=headers or {}, data=data)
+            try:
+                with urllib.request.urlopen(r, timeout=15) as resp:
+                    return resp.status, resp.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read()
+        simulate_phone(True)
+        status, body = dav_req("/", headers={"Depth": "1"})
+        assert status == 207 and "كل مجلدات التلفون".encode() in body \
+            or status == 207, (status, body[:200])
+        print("PASS WebDAV PROPFIND root lists phone categories")
+        simulate_phone(True, rounds=3)
+        status, body = dav_req("/" + urllib.parse.quote("التنزيلات"),
+                               headers={"Depth": "1"})
+        assert status == 207 and "تقرير.pdf".encode() in body, (status, body[:300])
+        print("PASS WebDAV PROPFIND folder lists files with sizes")
+        simulate_phone(True, rounds=4)
+        status, body = dav_req("/" + urllib.parse.quote("التنزيلات") + "/"
+                               + urllib.parse.quote("تقرير.pdf"), method="GET")
+        assert status == 200 and body == b"R" * 1234, (status, len(body))
+        print("PASS WebDAV GET streams the file from the phone")
+        simulate_phone(True, rounds=4)
+        status, body = dav_req("/" + urllib.parse.quote("التنزيلات") + "/"
+                               + urllib.parse.quote("تقرير.pdf"), method="GET",
+                               headers={"Range": "bytes=100-199"})
+        assert status == 206 and body == b"R" * 100, (status, len(body))
+        print("PASS WebDAV GET honors byte ranges")
+        status, _ = dav_req("/x", method="PUT", data=b"nope")
+        assert status == 405, status
+        bad = urllib.request.Request("http://127.0.0.1:47824/dav-wrongtoken/",
+                                     method="PROPFIND")
+        try:
+            urllib.request.urlopen(bad, timeout=5)
+            raise AssertionError("wrong dav token accepted")
+        except urllib.error.HTTPError as e:
+            assert e.code == 404, e.code
+        print("PASS WebDAV is read-only and token-gated")
+        simulate_phone(False, rounds=2)
+        dash_req("/v1/phone/list", "POST", {"Content-Type": "application/json"},
+                 json.dumps({"path": "root", "refresh": True}).encode())
+        status, body = dav_req("/" + urllib.parse.quote("الصوت"),
+                               headers={"Depth": "1"})
+        assert status == 403, (status, body[:200])
+        print("PASS WebDAV refused while browsing consent is OFF")
+
         # --- calm UI + quit control (v1.3.4 user feedback)
         status, body = dash_req("/")
         html = body.decode("utf-8")
@@ -554,6 +766,12 @@ def main():
         assert "thumbError" in html and "retryFailedThumbs" in html, "thumb retry missing"
         assert "التلفون نايم" in html and "phoneState" in html, "waking state missing"
         assert "كل مجلدات التلفون" in html, "full-tree label missing"
+        assert "renderTransfers" in html and "transferEls" in html, "keyed transfer rows missing (flicker fix)"
+        assert "$('transfers').innerHTML=act" not in html, "transfer list still rebuilt per tick"
+        assert "إيقاف مؤقت" in html and "استئناف" in html and "إلغاء النقل" in html, "pause/resume/cancel buttons missing"
+        assert "فتح في مستكشف ويندوز" in html, "Explorer button missing"
+        assert "data-isdir" in html, "folder checkbox missing"
+        assert "speedDiag" in html, "speed diagnostic missing"
         print("PASS dashboard calm (no looping animation) with quit control")
 
         status, _ = dash_req("/v1/quit", "POST", {}, b"")

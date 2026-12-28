@@ -107,3 +107,12 @@ func openBrowser(url string) {
 func openFolder(path string) {
 	_ = exec.Command("explorer", path).Start()
 }
+
+// openExplorerWebDAV opens the phone-files WebDAV root in File
+// Explorer via its UNC form (\\127.0.0.1@port\dav-token\), which the
+// Windows WebClient redirector handles as a network folder. If the
+// WebClient service is disabled Explorer shows its own error; the
+// dashboard also displays the address to paste manually.
+func openExplorerWebDAV(unc, url string) error {
+	return exec.Command("explorer.exe", unc).Start()
+}

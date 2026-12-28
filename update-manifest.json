@@ -1,17 +1,17 @@
 {
   "app": "wasel",
-  "version": "1.5.2",
-  "versionCode": 13,
-  "notes": "واصل 1.5.2: النقل بيكمّل حتى والشاشة مقفولة، حالة الاتصال في الخلفية واضحة مع إذن إشعارات وبطارية بدون قيود، وكل مجلدات التلفون ظاهرة من الكمبيوتر بموافقتك، والصور المصغّرة بتتعاد محاولتها لو التلفون نايم.",
-  "publishedAt": "2026-12-28T17:47:13Z",
+  "version": "1.6.0",
+  "versionCode": 14,
+  "notes": "واصل 1.6.0: نقل أسرع بمسارات متوازية وتشخيص شبكة (2.4GHz ولا 5GHz)، صفوف نقل ثابتة من غير اختفاء، مربع لتنزيل مجلد كامل بترتيبه، ملفات الموبايل في مستكشف ويندوز، وإيقاف مؤقت واستئناف وإلغاء لكل نقل.",
+  "publishedAt": "2026-12-28T18:07:21Z",
   "windows": {
-    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.5.2/Wasel-Windows.exe",
-    "sha256": "6533e9d142c27a3c652cd4abf6fa4e6e36cbad15ec2c70f75aa214362e871b28",
-    "size": 7399936
+    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.6.0/Wasel-Windows.exe",
+    "sha256": "87908d2b67941a34281933bdaabf3dce842895404607a815617eb00773e99039",
+    "size": 7607808
   },
   "android": {
-    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.5.2/Wasel-Android.apk",
-    "sha256": "b9287d9a9b7c2591c0a868cc993982c5e3fc071eea46216c7ac9173b4abb811e",
-    "size": 419029
+    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.6.0/Wasel-Android.apk",
+    "sha256": "810c332f72ab4e0a3cc857beb4ef568429d5555fb4f0017750c468cb99ec8aa2",
+    "size": 427221
   }
 }

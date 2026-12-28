@@ -25,8 +25,8 @@ import java.security.MessageDigest;
  */
 final class UpdateManager {
 
-    static final int CURRENT_VERSION_CODE = 13;
-    static final String CURRENT_VERSION_NAME = "1.5.2";
+    static final int CURRENT_VERSION_CODE = 14;
+    static final String CURRENT_VERSION_NAME = "1.6.0";
 
     /** Embedded update source (GitHub Releases). Hidden from the user:
      *  the updates card is one button, no link handling at all. */

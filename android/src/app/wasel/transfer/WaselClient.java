@@ -29,6 +29,10 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Wasel Protocol client. Pure local-network: pairing payload comes from
@@ -165,6 +169,28 @@ public final class WaselClient {
 
     public interface Progress {
         void onProgress(long sentBytes, long totalBytes, long speedBps);
+    }
+
+    /** Pause/cancel control checked by upload streams (v1.6.0). */
+    public interface Control {
+        int CONTINUE = 0, PAUSE = 1, CANCEL = 2;
+        int check();
+    }
+
+    public static final class PausedException extends IOException {
+        public PausedException() { super("paused"); }
+    }
+
+    public static final class CancelledException extends IOException {
+        public CancelledException() { super("cancelled"); }
+    }
+
+    /** What the PC already has for a transfer: covered byte ranges. */
+    public static final class UploadState {
+        public long received;
+        public final List<long[]> ranges = new ArrayList<>();
+        public String state = "";
+        public boolean complete;
     }
 
     private final String deviceName;
@@ -387,7 +413,7 @@ public final class WaselClient {
         return found;
     }
 
-    public long uploadState(Pairing p, String transferId) throws Exception {
+    public UploadState uploadStateFull(Pairing p, String transferId) throws Exception {
         HttpURLConnection c = open(p, p.activeHost,
                 "/v1/upload-state?transferId=" + URLEncoder.encode(transferId, "UTF-8"), "GET");
         int code;
@@ -399,7 +425,24 @@ public final class WaselClient {
         }
         if (code != 200) throw new IOException("upload-state HTTP " + code);
         JSONObject o = new JSONObject(readAll(c.getInputStream()));
-        return o.optLong("received", 0);
+        UploadState st = new UploadState();
+        st.received = o.optLong("received", 0);
+        st.state = o.optString("state", "");
+        st.complete = o.optBoolean("complete", false);
+        JSONArray ranges = o.optJSONArray("ranges");
+        if (ranges != null) {
+            for (int i = 0; i < ranges.length(); i++) {
+                JSONArray r = ranges.optJSONArray(i);
+                if (r != null && r.length() == 2) {
+                    st.ranges.add(new long[]{r.optLong(0), r.optLong(1)});
+                }
+            }
+        }
+        return st;
+    }
+
+    public long uploadState(Pairing p, String transferId) throws Exception {
+        return uploadStateFull(p, transferId).received;
     }
 
     /**
@@ -408,6 +451,12 @@ public final class WaselClient {
      */
     public String upload(Pairing p, String transferId, String fileName, long size,
                          InputStreamFactory streams, Progress progress) throws Exception {
+        return upload(p, transferId, fileName, size, streams, progress, null, null, null);
+    }
+
+    public String upload(Pairing p, String transferId, String fileName, long size,
+                         InputStreamFactory streams, Progress progress, Control control,
+                         String relPath, String groupId) throws Exception {
         long offset = 0;
         try {
             offset = uploadState(p, transferId);
@@ -426,6 +475,12 @@ public final class WaselClient {
         c.setRequestProperty("X-File-Name", URLEncoder.encode(fileName, "UTF-8"));
         c.setRequestProperty("X-File-Size", String.valueOf(size));
         c.setRequestProperty("X-Offset", String.valueOf(offset));
+        if (relPath != null && !relPath.isEmpty()) {
+            c.setRequestProperty("X-Rel-Path", URLEncoder.encode(relPath, "UTF-8"));
+        }
+        if (groupId != null && !groupId.isEmpty()) {
+            c.setRequestProperty("X-Group-Id", groupId);
+        }
         c.setFixedLengthStreamingMode(size - offset);
 
         long sent = offset;
@@ -441,6 +496,11 @@ public final class WaselClient {
             int n;
             long lastReport = 0;
             while ((n = in.read(buf)) != -1) {
+                if (control != null) {
+                    int ctl = control.check();
+                    if (ctl == Control.PAUSE) throw new PausedException();
+                    if (ctl == Control.CANCEL) throw new CancelledException();
+                }
                 out.write(buf, 0, n);
                 sent += n;
                 long now = System.nanoTime();
@@ -457,6 +517,9 @@ public final class WaselClient {
                 }
             }
             out.flush();
+        } catch (PausedException | CancelledException e) {
+            c.disconnect();
+            throw e;
         } catch (IOException e) {
             if (isFingerprintMismatch(e)) throw new FingerprintMismatchException();
             throw e;
@@ -469,11 +532,299 @@ public final class WaselClient {
             throw e;
         }
         String body = readAll(code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream());
+        if (code == 409 && body.contains("paused")) throw new PausedException();
+        if (code == 409 && body.contains("cancelled")) throw new CancelledException();
         if (code != 200) {
             throw new IOException("HTTP " + code + " " + body);
         }
         JSONObject o = new JSONObject(body);
         return o.optString("name", fileName);
+    }
+
+    // ------------------------------------------------- parallel range upload
+    // v1.6.0 speed: one big file over ONE connection is limited by that
+    // connection's window/RTT and TLS record pacing, which is how a
+    // fast link ends up at a few MB/s. Four parallel range streams of
+    // 4 MiB chunks use the whole Wi-Fi link; the PC writes each chunk
+    // at its offset into a preallocated .part and tracks covered
+    // ranges, so pause/doze/resume only re-sends what's missing.
+
+    private static final long PARALLEL_MIN_BYTES = 8L << 20;
+    private static final long CHUNK_BYTES = 4L << 20;
+    private static final int PARALLEL_STREAMS = 4;
+
+    public static boolean shouldParallel(long size) {
+        return size >= PARALLEL_MIN_BYTES;
+    }
+
+    /** Opens the file positioned at `pos` (seekable, no skip-read). */
+    private InputStream openAt(android.net.Uri uri, long pos) throws IOException {
+        if (appContext == null) throw new IOException("no context");
+        android.content.ContentResolver cr = appContext.getContentResolver();
+        if ("file".equals(uri.getScheme())) {
+            java.io.FileInputStream fis = new java.io.FileInputStream(
+                    new java.io.File(uri.getPath()));
+            fis.getChannel().position(pos);
+            return fis;
+        }
+        android.os.ParcelFileDescriptor fd = cr.openFileDescriptor(uri, "r");
+        if (fd == null) throw new IOException("cannot open file");
+        java.io.FileInputStream fis = new java.io.FileInputStream(fd.getFileDescriptor());
+        try {
+            fis.getChannel().position(pos);
+        } catch (IOException e) {
+            // Non-seekable provider: fall back to skip.
+            skipFully(fis, pos);
+        }
+        return new BufferedInputStream(fis, 1 << 20) {
+            @Override public void close() throws IOException {
+                try { super.close(); } finally { fd.close(); }
+            }
+        };
+    }
+
+    /** Missing [start,end) ranges given covered ranges. */
+    static List<long[]> missingRanges(List<long[]> covered, long size) {
+        List<long[]> sorted = new ArrayList<>(covered);
+        sorted.sort((a, b) -> Long.compare(a[0], b[0]));
+        List<long[]> missing = new ArrayList<>();
+        long pos = 0;
+        for (long[] r : sorted) {
+            if (r[0] > pos) missing.add(new long[]{pos, Math.min(r[0], size)});
+            pos = Math.max(pos, r[1]);
+            if (pos >= size) break;
+        }
+        if (pos < size) missing.add(new long[]{pos, size});
+        return missing;
+    }
+
+    public String uploadParallel(Pairing p, String transferId, String fileName,
+                                 long size, android.net.Uri uri, Progress progress,
+                                 Control control, String relPath, String groupId)
+            throws Exception {
+        for (int round = 0; round < 4; round++) {
+            UploadState st;
+            try {
+                st = uploadStateFull(p, transferId);
+            } catch (FingerprintMismatchException e) {
+                throw e;
+            } catch (Exception e) {
+                st = new UploadState();
+            }
+            if (st.complete) return fileName;
+            if ("cancelled".equals(st.state)) throw new CancelledException();
+            List<long[]> covered = new ArrayList<>(st.ranges);
+            if (covered.isEmpty() && st.received > 0 && st.received < size) {
+                // Sequential-mode partial: prefix is already there.
+                covered.add(new long[]{0, st.received});
+            }
+            List<long[]> chunks = new ArrayList<>();
+            for (long[] m : missingRanges(covered, size)) {
+                for (long s0 = m[0]; s0 < m[1]; s0 += CHUNK_BYTES) {
+                    chunks.add(new long[]{s0, Math.min(m[1], s0 + CHUNK_BYTES)});
+                }
+            }
+            if (chunks.isEmpty()) return fileName;
+
+            AtomicLong sentTotal = new AtomicLong(size - missingBytes(chunks));
+            AtomicLong speed = new AtomicLong(0);
+            long[] window = {System.nanoTime(), sentTotal.get()};
+            Object progressLock = new Object();
+            java.util.function.LongConsumer report = sent -> {
+                if (progress == null) return;
+                synchronized (progressLock) {
+                    long now = System.nanoTime();
+                    double elapsed = (now - window[0]) / 1e9;
+                    if (elapsed >= 0.4) {
+                        long inst = (long) ((sent - window[1]) / elapsed);
+                        long prev = speed.get();
+                        speed.set(prev == 0 ? inst : (prev * 3 + inst) / 4);
+                        window[0] = now;
+                        window[1] = sent;
+                    }
+                    progress.onProgress(Math.min(sent, size), size, speed.get());
+                }
+            };
+
+            ExecutorService pool = Executors.newFixedThreadPool(PARALLEL_STREAMS);
+            List<Future<?>> futures = new ArrayList<>();
+            for (long[] chunk : chunks) {
+                futures.add(pool.submit(() -> {
+                    uploadChunkWithRetry(p, transferId, fileName, size, uri,
+                            chunk[0], chunk[1], control, relPath, groupId,
+                            n -> report.accept(sentTotal.addAndGet(n)));
+                    return null;
+                }));
+            }
+            pool.shutdown();
+            Exception failure = null;
+            for (Future<?> f : futures) {
+                try {
+                    f.get();
+                } catch (Exception e) {
+                    Throwable cause = e.getCause() != null ? e.getCause() : e;
+                    if (cause instanceof PausedException) failure = (PausedException) cause;
+                    else if (cause instanceof CancelledException) failure = (CancelledException) cause;
+                    else if (failure == null) {
+                        failure = cause instanceof Exception
+                                ? (Exception) cause : new IOException(String.valueOf(cause));
+                    }
+                }
+            }
+            if (failure instanceof PausedException
+                    || failure instanceof CancelledException) {
+                throw failure;
+            }
+            if (progress != null) {
+                progress.onProgress(Math.min(sentTotal.get(), size), size, speed.get());
+            }
+            // Verify completion; another round fills any holes.
+            UploadState after = uploadStateFull(p, transferId);
+            if (after.complete || after.received >= size) return fileName;
+            if (failure != null && round == 3) throw failure;
+        }
+        throw new IOException("upload did not complete");
+    }
+
+    private static long missingBytes(List<long[]> chunks) {
+        long total = 0;
+        for (long[] c : chunks) total += c[1] - c[0];
+        return total;
+    }
+
+    private void uploadChunkWithRetry(Pairing p, String transferId, String fileName,
+                                      long size, android.net.Uri uri, long start, long end,
+                                      Control control, String relPath, String groupId,
+                                      java.util.function.LongConsumer onBytes)
+            throws Exception {
+        Exception last = null;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            if (control != null) {
+                int ctl = control.check();
+                if (ctl == Control.PAUSE) throw new PausedException();
+                if (ctl == Control.CANCEL) throw new CancelledException();
+            }
+            try {
+                uploadChunk(p, transferId, fileName, size, uri, start, end,
+                        control, relPath, groupId, attempt == 0 ? onBytes : null);
+                return;
+            } catch (PausedException | CancelledException e) {
+                throw e;
+            } catch (Exception e) {
+                if (isFingerprintMismatch(e)) throw new FingerprintMismatchException();
+                last = e;
+                Thread.sleep(400L * (attempt + 1));
+            }
+        }
+        throw last != null ? last : new IOException("chunk failed");
+    }
+
+    private void uploadChunk(Pairing p, String transferId, String fileName, long size,
+                             android.net.Uri uri, long start, long end, Control control,
+                             String relPath, String groupId,
+                             java.util.function.LongConsumer onBytes) throws Exception {
+        HttpURLConnection c = open(p, p.activeHost, "/v1/upload", "POST");
+        c.setDoOutput(true);
+        c.setReadTimeout(120000);
+        c.setRequestProperty("Content-Type", "application/octet-stream");
+        c.setRequestProperty("X-Transfer-Id", transferId);
+        c.setRequestProperty("X-File-Name", URLEncoder.encode(fileName, "UTF-8"));
+        c.setRequestProperty("X-File-Size", String.valueOf(size));
+        c.setRequestProperty("X-Range-Start", String.valueOf(start));
+        c.setRequestProperty("X-Range-End", String.valueOf(end));
+        if (relPath != null && !relPath.isEmpty()) {
+            c.setRequestProperty("X-Rel-Path", URLEncoder.encode(relPath, "UTF-8"));
+        }
+        if (groupId != null && !groupId.isEmpty()) {
+            c.setRequestProperty("X-Group-Id", groupId);
+        }
+        c.setFixedLengthStreamingMode(end - start);
+        try (InputStream in = openAt(uri, start);
+             OutputStream out = c.getOutputStream()) {
+            byte[] buf = new byte[1 << 20];
+            long remaining = end - start;
+            while (remaining > 0) {
+                if (control != null) {
+                    int ctl = control.check();
+                    if (ctl == Control.PAUSE) throw new PausedException();
+                    if (ctl == Control.CANCEL) throw new CancelledException();
+                }
+                int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+                if (n == -1) throw new IOException("unexpected EOF");
+                out.write(buf, 0, n);
+                remaining -= n;
+                if (onBytes != null) onBytes.accept(n);
+            }
+            out.flush();
+        } catch (PausedException | CancelledException e) {
+            c.disconnect();
+            throw e;
+        } catch (IOException e) {
+            if (isFingerprintMismatch(e)) throw new FingerprintMismatchException();
+            throw e;
+        }
+        int code = c.getResponseCode();
+        String body = readAll(code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream());
+        if (code == 409 && body.contains("paused")) throw new PausedException();
+        if (code == 409 && body.contains("cancelled")) throw new CancelledException();
+        if (code != 200) throw new IOException("chunk HTTP " + code + " " + body);
+    }
+
+    /** Reports phone-initiated pause/cancel/resume to the PC row. */
+    public void postTransferState(Pairing p, String transferId, String state,
+                                  String name, long total, String groupId,
+                                  String relPath) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("id", transferId);
+        body.put("state", state);
+        if (name != null) body.put("name", name);
+        if (total > 0) body.put("total", total);
+        if (groupId != null) body.put("groupId", groupId);
+        if (relPath != null) body.put("relPath", relPath);
+        postJson(p, "/v1/transfer-state", body);
+    }
+
+    /**
+     * Streams a byte range of a phone file to the PC's Explorer fetch
+     * relay (WebDAV GET on loopback). No whole-file buffering.
+     */
+    public void postFetchStream(Pairing p, String fetchId, android.net.Uri uri,
+                                long offset, long length) throws Exception {
+        HttpURLConnection c = open(p, p.activeHost,
+                "/v1/phone/fetch-stream?id=" + URLEncoder.encode(fetchId, "UTF-8"), "POST");
+        c.setDoOutput(true);
+        c.setReadTimeout(120000);
+        c.setRequestProperty("Content-Type", "application/octet-stream");
+        c.setFixedLengthStreamingMode(length);
+        try (InputStream in = openAt(uri, offset);
+             OutputStream out = c.getOutputStream()) {
+            byte[] buf = new byte[1 << 20];
+            long remaining = length;
+            while (remaining > 0) {
+                int n = in.read(buf, 0, (int) Math.min(buf.length, remaining));
+                if (n == -1) throw new IOException("unexpected EOF");
+                out.write(buf, 0, n);
+                remaining -= n;
+            }
+            out.flush();
+        } catch (IOException e) {
+            if (isFingerprintMismatch(e)) throw new FingerprintMismatchException();
+            throw e;
+        }
+        int code = c.getResponseCode();
+        readAll(code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream());
+        if (code != 200) throw new IOException("fetch-stream HTTP " + code);
+    }
+
+    public void postFetchError(Pairing p, String fetchId, String error) throws Exception {
+        HttpURLConnection c = open(p, p.activeHost,
+                "/v1/phone/fetch-stream?id=" + URLEncoder.encode(fetchId, "UTF-8"), "POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("X-Wasel-Error", error);
+        c.setFixedLengthStreamingMode(0);
+        c.getOutputStream().close();
+        int code = c.getResponseCode();
+        readAll(code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream());
     }
 
     /** POSTs JSON to a token endpoint on the paired PC, returns parsed reply. */
@@ -519,8 +870,16 @@ public final class WaselClient {
      */
     public org.json.JSONArray pollCommands(Pairing p, boolean browseEnabled)
             throws Exception {
+        return pollCommands(p, browseEnabled, null);
+    }
+
+    /** Long-poll, also reporting Wi-Fi band/link/signal for the speed
+     *  diagnostic shown on both devices. */
+    public org.json.JSONArray pollCommands(Pairing p, boolean browseEnabled,
+                                           JSONObject wifi) throws Exception {
         JSONObject body = new JSONObject();
         body.put("browseEnabled", browseEnabled);
+        if (wifi != null) body.put("wifi", wifi);
         HttpURLConnection c = open(p, p.activeHost, "/v1/phone/poll", "POST");
         c.setReadTimeout(30000); // long-poll window + margin
         c.setDoOutput(true);

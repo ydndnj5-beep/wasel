@@ -25,3 +25,9 @@ func openBrowser(url string) {
 func openFolder(path string) {
 	_ = exec.Command("xdg-open", path).Start()
 }
+
+// Explorer WebDAV opening is Windows-only; other builds (tests) just
+// report the URL.
+func openExplorerWebDAV(unc, url string) error {
+	return fmt.Errorf("Windows Explorer is Windows-only")
+}

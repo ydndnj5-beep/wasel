@@ -496,6 +496,14 @@ public final class PhoneFiles {
                 // even with all-files access on newer versions.
                 String p = k.getPath().replace('\\', '/');
                 if (p.endsWith("/Android/data") || p.endsWith("/Android/obb")) continue;
+                // Folders match search too, so they can be selected and
+                // transferred whole from search results (v1.6.0).
+                if (k.getName().toLowerCase(Locale.US).contains(q)) {
+                    try {
+                        String rel = relOf(root, k.getCanonicalFile());
+                        out.add(dir("fs:" + b64(rel), k.getName()));
+                    } catch (Exception ignored) { }
+                }
                 searchFs(k, q, out, visited);
             } else if (k.getName().toLowerCase(Locale.US).contains(q)) {
                 try {

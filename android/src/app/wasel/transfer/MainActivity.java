@@ -111,6 +111,16 @@ public class MainActivity extends Activity {
     private TextView updateProgressText;
     private Button updateButton;
     private LinearLayout fileListBox;
+    private TextView wifiText;
+    // Keyed file rows (v1.6.0 flicker fix): created once per file and
+    // updated in place, never rebuilt on progress ticks.
+    private static final class FileRow {
+        LinearLayout container;
+        TextView sub;
+        TextView remove;
+        Button pauseBtn, resumeBtn, cancelBtn;
+    }
+    private final java.util.Map<String, FileRow> fileRows = new java.util.HashMap<>();
     private TextView filesHint;
     private Button pickButton;
     private Button sendButton;
@@ -149,6 +159,7 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------ UI
 
     private void buildUi() {
+        fileRows.clear();
         ScrollView scroll = new ScrollView(this);
         scroll.setBackground(Ui.background(this));
         scroll.setFillViewport(true);
@@ -227,6 +238,11 @@ public class MainActivity extends Activity {
         localBadge.setBackground(Ui.outline(this, Ui.LIME, 999));
         deviceCard.addView(localBadge, Ui.matchWrap());
         Ui.margins(localBadge, this, 0, 10, 0, 0);
+
+        wifiText = Ui.text(this, "", 13, Ui.MUTED, false);
+        wifiText.setGravity(Gravity.CENTER);
+        deviceCard.addView(wifiText, Ui.matchWrap());
+        Ui.margins(wifiText, this, 0, 10, 0, 0);
 
         scanButton = Ui.primaryButton(this, "امسح رمز QR من الكمبيوتر");
         scanButton.setOnClickListener(v -> startScan());
@@ -569,64 +585,172 @@ public class MainActivity extends Activity {
         }
         statusBadge.setContentDescription(statusBadge.getText());
         Ui.pulseDot(statusDot, connected);
+        refreshWifiUi();
         refreshSendEnabled();
     }
 
     private void refreshFilesUi() {
-        fileListBox.removeAllViews();
         long total = 0;
         for (Picked f : files) total += Math.max(0, f.size);
         filesHint.setText(files.isEmpty()
                 ? "صور، فيديوهات، مستندات، أي ملفات — اختر اللي عايز تبعته."
                 : files.size() + " ملف · الحجم الكلي " + Ui.fmtSize(total));
 
+        java.util.Set<String> seen = new java.util.HashSet<>();
         for (Picked f : files) {
-            LinearLayout row = Ui.row(this);
-            row.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
-
-            TextView glyph = Ui.text(this, Ui.fileKind(f.name), 12.5f, Ui.TEAL, true);
-            glyph.setGravity(Gravity.CENTER);
-            glyph.setBackground(Ui.outline(this, Ui.LINE, 12));
-            glyph.setContentDescription("نوع الملف: " + Ui.fileKind(f.name));
-            row.addView(glyph, new LinearLayout.LayoutParams(
-                    Ui.dp(this, 56), Ui.dp(this, 40)));
-
-            LinearLayout texts = Ui.column(this);
-            TextView name = Ui.text(this, f.name, 15, Ui.TEXT, true);
-            name.setMaxLines(1);
-            name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
-            String sub = Ui.fmtSize(Math.max(0, f.size));
-            if ("done".equals(f.state)) sub += " · وصل";
-            else if ("failed".equals(f.state)) sub += " · ما وصلش، هيكمّل عند إعادة الإرسال";
-            else if ("sending".equals(f.state)) sub += " · بيتنقل… " + Ui.fmtSize(f.sent);
-            TextView subView = Ui.text(this, sub, 12.5f,
-                    "failed".equals(f.state) ? Ui.DANGER : Ui.MUTED, false);
-            texts.addView(name);
-            texts.addView(subView);
-            LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            tp.setMarginStart(Ui.dp(this, 10));
-            row.addView(texts, tp);
-
-            if (!sending) {
-                TextView remove = Ui.text(this, "✕", 17, Ui.MUTED, true);
-                remove.setGravity(Gravity.CENTER);
-                remove.setContentDescription("إزالة " + f.name);
-                remove.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
-                remove.setOnClickListener(v -> {
-                    files.remove(f);
-                    refreshFilesUi();
-                });
-                row.addView(remove, new LinearLayout.LayoutParams(
-                        Ui.dp(this, 48), Ui.dp(this, 48)));
+            seen.add(f.transferId);
+            FileRow row = fileRows.get(f.transferId);
+            if (row == null) {
+                row = buildFileRow(f);
+                fileRows.put(f.transferId, row);
             }
-            fileListBox.addView(row, Ui.matchWrap());
-
-            View divider = new View(this);
-            divider.setBackgroundColor(Ui.LINE);
-            fileListBox.addView(divider, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 1))));
+            String sub = Ui.fmtSize(Math.max(0, f.size));
+            int subColor = Ui.MUTED;
+            switch (f.state) {
+                case "done": sub += " · وصل"; subColor = Ui.LIME; break;
+                case "failed": sub += " · ما وصلش، دوس استئناف وهيكمّل"; subColor = Ui.DANGER; break;
+                case "sending": sub += " · بيتنقل… " + Ui.fmtSize(f.sent); break;
+                case "paused": sub += " · موقوف مؤقتًا عند " + Ui.fmtSize(f.sent); subColor = Ui.AMBER; break;
+                case "cancelled": sub += " · اتلغى"; subColor = Ui.DANGER; break;
+                default: break;
+            }
+            if (!sub.equals(row.sub.getText().toString())) row.sub.setText(sub);
+            row.sub.setTextColor(subColor);
+            boolean active = "sending".equals(f.state);
+            boolean paused = "paused".equals(f.state) || "failed".equals(f.state);
+            row.pauseBtn.setVisibility(active ? View.VISIBLE : View.GONE);
+            row.resumeBtn.setVisibility(paused ? View.VISIBLE : View.GONE);
+            row.cancelBtn.setVisibility(active || paused ? View.VISIBLE : View.GONE);
+            row.remove.setVisibility(!sending && !active && !paused
+                    ? View.VISIBLE : View.GONE);
+            // Reorder without recreating: detach + re-add same view.
+            if (row.container.getParent() != null) {
+                fileListBox.removeView(row.container);
+            }
+            fileListBox.addView(row.container, Ui.matchWrap());
+        }
+        for (String id : new ArrayList<>(fileRows.keySet())) {
+            if (!seen.contains(id)) {
+                FileRow row = fileRows.remove(id);
+                if (row != null && row.container.getParent() != null) {
+                    fileListBox.removeView(row.container);
+                }
+            }
         }
         refreshSendEnabled();
+    }
+
+    private FileRow buildFileRow(Picked f) {
+        FileRow row = new FileRow();
+        row.container = Ui.column(this);
+        LinearLayout line = Ui.row(this);
+        line.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 6));
+
+        TextView glyph = Ui.text(this, Ui.fileKind(f.name), 12.5f, Ui.TEAL, true);
+        glyph.setGravity(Gravity.CENTER);
+        glyph.setBackground(Ui.outline(this, Ui.LINE, 12));
+        glyph.setContentDescription("نوع الملف: " + Ui.fileKind(f.name));
+        line.addView(glyph, new LinearLayout.LayoutParams(
+                Ui.dp(this, 56), Ui.dp(this, 40)));
+
+        LinearLayout texts = Ui.column(this);
+        TextView name = Ui.text(this, f.name, 15, Ui.TEXT, true);
+        name.setMaxLines(1);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+        row.sub = Ui.text(this, "", 12.5f, Ui.MUTED, false);
+        texts.addView(name);
+        texts.addView(row.sub);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tp.setMarginStart(Ui.dp(this, 10));
+        line.addView(texts, tp);
+
+        row.remove = Ui.text(this, "✕", 17, Ui.MUTED, true);
+        row.remove.setGravity(Gravity.CENTER);
+        row.remove.setContentDescription("إزالة " + f.name);
+        row.remove.setPadding(Ui.dp(this, 10), Ui.dp(this, 6),
+                Ui.dp(this, 4), Ui.dp(this, 6));
+        row.remove.setOnClickListener(v -> {
+            files.remove(f);
+            refreshFilesUi();
+        });
+        line.addView(row.remove, new LinearLayout.LayoutParams(
+                Ui.dp(this, 48), Ui.dp(this, 48)));
+        row.container.addView(line, Ui.matchWrap());
+
+        // Pause / resume / cancel for this transfer (v1.6.0).
+        LinearLayout btns = Ui.row(this);
+        row.pauseBtn = Ui.ghostButton(this, "⏸ إيقاف مؤقت");
+        row.pauseBtn.setOnClickListener(v -> {
+            ConnectionService.pauseTransfer(this, f.transferId);
+            f.state = "paused";
+            refreshFilesUi();
+        });
+        row.resumeBtn = Ui.ghostButton(this, "▶ استئناف");
+        row.resumeBtn.setOnClickListener(v -> {
+            ConnectionService.resumeTransfer(this, f.transferId);
+            f.state = "sending";
+            sending = true;
+            progressBox.setVisibility(View.VISIBLE);
+            refreshFilesUi();
+            watchTransfers();
+        });
+        row.cancelBtn = Ui.ghostButton(this, "✕ إلغاء النقل");
+        row.cancelBtn.setOnClickListener(v -> {
+            ConnectionService.cancelTransfer(this, f.transferId);
+            f.state = "cancelled";
+            refreshFilesUi();
+        });
+        for (Button b : new Button[]{row.pauseBtn, row.resumeBtn, row.cancelBtn}) {
+            b.setTextSize(13.5f);
+            b.setMinHeight(Ui.dp(this, 44));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            lp.setMarginStart(Ui.dp(this, 6));
+            btns.addView(b, lp);
+        }
+        row.container.addView(btns, Ui.matchWrap());
+
+        View divider = new View(this);
+        divider.setBackgroundColor(Ui.LINE);
+        row.container.addView(divider, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 1))));
+        Ui.margins(divider, this, 0, 8, 0, 0);
+        return row;
+    }
+
+    /** Speed diagnostic: Wi-Fi band/link/signal in plain Arabic. */
+    private void refreshWifiUi() {
+        if (wifiText == null) return;
+        org.json.JSONObject wifi = ConnectionService.wifiInfo(this);
+        if (wifi == null) {
+            wifiText.setText("");
+            return;
+        }
+        int freq = wifi.optInt("freqMHz", -1);
+        int link = wifi.optInt("linkMbps", 0);
+        int rssi = wifi.optInt("rssi", 0);
+        String band = freq >= 4900 ? "5GHz"
+                : freq >= 2400 && freq < 3000 ? "2.4GHz" : "";
+        if (band.isEmpty() && link <= 0) {
+            wifiText.setText("");
+            return;
+        }
+        StringBuilder sb = new StringBuilder("سرعة الشبكة: ");
+        if (!band.isEmpty()) sb.append("واي فاي ").append(band);
+        if (link > 0) sb.append(" · رابط ").append(link).append(" Mbps");
+        if (rssi != 0) sb.append(" · إشارة ").append(rssi).append(" dBm");
+        if ("2.4GHz".equals(band)) {
+            sb.append("\nدي شبكة 2.4GHz وسرعتها القصوى قليلة (غالبًا 3–6 ميجا/ثانية). "
+                    + "وصّل التلفون على شبكة 5GHz بتاعة الراوتر لأسرع نقل.");
+            wifiText.setTextColor(Ui.AMBER);
+        } else {
+            if (rssi != 0 && rssi < -75) {
+                sb.append("\nالإشارة ضعيفة، قرّب من الراوتر لأسرع نقل.");
+            }
+            wifiText.setTextColor(Ui.MUTED);
+        }
+        wifiText.setText(sb.toString());
     }
 
     private void refreshSendEnabled() {
@@ -977,7 +1101,7 @@ public class MainActivity extends Activity {
         // the queue is persisted so even process death resumes.
         java.util.List<ConnectionService.UploadItem> items = new ArrayList<>();
         for (Picked f : files) {
-            if ("done".equals(f.state)) continue;
+            if ("done".equals(f.state) || "cancelled".equals(f.state)) continue;
             ConnectionService.UploadItem it = new ConnectionService.UploadItem();
             it.uri = f.uri.toString();
             it.name = f.name;
@@ -1004,25 +1128,38 @@ public class MainActivity extends Activity {
                 String st = snap.states.get(f.transferId);
                 if (st != null) f.state = st;
             }
+            synchronized (snap.items) {
+                for (ConnectionService.ItemInfo info : snap.items) {
+                    for (Picked f : files) {
+                        if (f.transferId.equals(info.id)) f.sent = info.sent;
+                    }
+                }
+            }
             if (snap.totalBytes > 0) {
                 Ui.smoothProgress(progressBar,
                         (int) (snap.sentBytes * 1000 / snap.totalBytes));
                 long eta = snap.speedBps > 0
                         ? (snap.totalBytes - snap.sentBytes) / snap.speedBps : 0;
-                progressText.setText("بيتنقل: " + Ui.fmtSize(snap.sentBytes)
+                String verb = snap.active ? "بيتنقل"
+                        : snap.pausedFiles > 0 ? "موقوف مؤقتًا" : "النقل";
+                progressText.setText(verb + ": " + Ui.fmtSize(snap.sentBytes)
                         + " / " + Ui.fmtSize(snap.totalBytes)
                         + (snap.speedBps > 0 ? " · " + Ui.fmtSize(snap.speedBps)
                                 + "/ث · فاضل " + etaText(eta) : "")
-                        + " — هيكمّل حتى والشاشة مقفولة");
+                        + (snap.pausedFiles > 0 && !snap.active
+                                ? " — دوس «استئناف» وهيكمّل من حيث وقف"
+                                : " — هيكمّل حتى والشاشة مقفولة"));
             }
             refreshFilesUi();
-            if (snap.active) {
-                transferWatch.postDelayed(this, 600);
+            if (snap.active || snap.pausedFiles > 0) {
+                // Stay watching while paused so resume updates live.
+                transferWatch.postDelayed(this, snap.active ? 600 : 1500);
             } else if (sending) {
                 sending = false;
                 progressBox.setVisibility(View.GONE);
                 resultText.setVisibility(View.VISIBLE);
-                if (snap.failedFiles == 0 && snap.doneFiles > 0) {
+                if (snap.failedFiles == 0 && snap.cancelledFiles == 0
+                        && snap.doneFiles > 0) {
                     resultText.setTextColor(Ui.LIME);
                     resultText.setText("وصلت كل الملفات إلى "
                             + (pairing != null ? pairing.name : "الكمبيوتر")
@@ -1031,8 +1168,11 @@ public class MainActivity extends Activity {
                 } else {
                     resultText.setTextColor(Ui.DANGER);
                     resultText.setText("وصل " + snap.doneFiles + " من "
-                            + snap.totalFiles + " ملف. اللي ما وصلش لسه في "
-                            + "القائمة — دوس إرسال تاني وهيكمّل من حيث وقف.");
+                            + snap.totalFiles + " ملف"
+                            + (snap.cancelledFiles > 0
+                                    ? "، واتلغى " + snap.cancelledFiles : "")
+                            + ". اللي ما وصلش لسه في القائمة — دوس «استئناف» "
+                            + "وهيكمّل من حيث وقف.");
                     files.removeIf(f -> "done".equals(f.state));
                 }
                 refreshFilesUi();

@@ -78,6 +78,11 @@ const dashboardHTML = `<!doctype html>
   .bar i{display:block;height:100%;width:0;border-radius:99px;transition:width .35s ease;background:linear-gradient(90deg,var(--teal),var(--cyan),var(--lime))}
   .state{font-size:13px;margin-top:7px;color:var(--muted)}
   .state.ok{color:var(--lime)} .state.err{color:var(--danger)}
+  .state.paused{color:var(--amber)}
+  .tbtns{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .tbtns button{min-height:40px;padding:6px 16px;font-size:14px}
+  .speed-diag{color:var(--muted);font-size:14px;line-height:1.9;margin-top:10px}
+  .speed-diag b{color:var(--text)}
   footer{color:var(--muted);font-size:13px;text-align:center;margin-top:26px;line-height:2}
   .upd-msg{line-height:1.9;margin-top:12px}
   .upd-notes{color:var(--muted);white-space:pre-wrap;line-height:1.9;font-size:14px}
@@ -208,6 +213,7 @@ const dashboardHTML = `<!doctype html>
     <section class="stack">
       <div class="card">
         <h2>النقل الآن</h2>
+        <div class="speed-diag" id="speedDiag"></div>
         <div id="transfers"><div class="empty"><div class="big" aria-hidden="true">◎</div>لسه ما فيش ملفات بتتنقل.<br>أول ما تدوس «إرسال» من الموبايل هتشوف التقدم هنا لحظة بلحظة.</div></div>
       </div>
       <div class="card">
@@ -225,7 +231,9 @@ const dashboardHTML = `<!doctype html>
       <input id="phoneSearch" type="search" placeholder="ابحث في كل ملفات الموبايل…" oninput="phoneSearchInput()">
       <button onclick="loadPhone(phonePath,true)">⟳ تحديث القائمة</button>
       <button class="primary" id="phoneDownloadBtn" onclick="downloadSelected()" disabled>تنزيل المحدد</button>
+      <button onclick="openExplorer()">فتح في مستكشف ويندوز</button>
     </div>
+    <div class="speed-diag" id="explorerMsg">تقدر كمان تشوف ملفات موبايلك جوه «مستكشف ويندوز» نفسه وتنسخ منها على الكمبيوتر (للقراءة والنسخ من الموبايل بس، ولازم تصفح الملفات يكون مفعّل على الموبايل). الملفات الكبيرة أوي (أكتر من 50 ميجا) نزّلها من هنا، لأن مستكشف ويندوز ليه حد افتراضي لحجم الملف.</div>
     <div id="phoneState" class="phone-state">دوس «تصفح ملفات الموبايل» عشان تشوف ملفاتك هنا.</div>
     <div class="rowbtns" id="phoneStartRow">
       <button class="primary" onclick="loadPhone('root')">تصفح ملفات الموبايل</button>
@@ -305,6 +313,124 @@ function renderUpdate(u){
       :(fmt(u.downloaded)+(u.total?' / '+fmt(u.total)+' · '+pct+'٪':''));
   }else $('updProgress').textContent='';
 }
+
+// Keyed list rendering (v1.6.0 flicker fix): rows are created once per
+// transfer/file id and updated in place on every tick — never rebuilt —
+// so a transferring file no longer disappears and reappears.
+const transferEls=new Map(), fileEls=new Map();
+let transfersEmptyShown=false, filesEmptyShown=false, lastSpeedText='';
+function transferStateText(t,pct){
+  if(t.state==='cancelled')return ['اتلغى النقل','err'];
+  if(t.done||t.state==='done')return [t.kind==='group'?('وصل المجلد كامل ('+t.filesDone+' ملف) — هتلاقيه في مجلد الاستقبال'):'وصل بنجاح','ok'];
+  if(t.state==='paused')return ['موقوف مؤقتًا — دوس «استئناف» وهيكمّل من حيث وقف','paused'];
+  if(t.state==='preparing')return ['بنجهّز المجلد وبنعدّ ملفاته…',''];
+  if(t.state==='failed'||t.failed)return [(t.failed||'حصلت مشكلة')+' — دوس «استئناف» وهيكمّل من حيث وقف','err'];
+  let txt='بينقل دلوقتي… '+pct+'٪';
+  if(t.kind==='group'&&t.filesTotal)txt+=' · '+t.filesDone+' من '+t.filesTotal+' ملف';
+  if(t.speedBps)txt+=' بسرعة '+fmt(t.speedBps)+'/ث · فاضل '+eta(t);
+  return [txt,''];
+}
+async function transferControl(id,action){
+  if(action==='cancel'&&!confirm('تلغي النقل ده؟ الجزء اللي وصل هيتمسح.'))return;
+  try{await fetch('/v1/transfer/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id,action})})}catch(e){}
+  tick();
+}
+function renderTransfers(s){
+  const box=$('transfers');
+  const act=s.transfers.filter(t=>!t.groupId&&(!t.done||(s.now-t.updatedAt)<30||t.state==='cancelled'&&(s.now-t.updatedAt)<30));
+  if(!act.length){
+    if(!transfersEmptyShown){
+      transferEls.clear();
+      box.innerHTML='<div class="empty"><div class="big" aria-hidden="true">◎</div>لسه ما فيش ملفات بتتنقل.<br>أول ما تدوس «إرسال» من الموبايل أو تختار ملفات من تحت هتشوف التقدم هنا.</div>';
+      transfersEmptyShown=true;
+    }
+    return;
+  }
+  if(transfersEmptyShown){box.innerHTML='';transfersEmptyShown=false}
+  const seen=new Set();
+  for(const t of act){
+    seen.add(t.id);
+    let el=transferEls.get(t.id);
+    if(!el){
+      el=document.createElement('div');el.className='item';el.dataset.id=t.id;
+      el.innerHTML='<div class="top"><span class="fname"></span><span class="fmeta"></span></div>'
+        +'<div class="bar"><i></i></div><div class="state"></div>'
+        +'<div class="tbtns"><button data-act="pause">إيقاف مؤقت</button>'
+        +'<button data-act="resume">استئناف</button>'
+        +'<button data-act="cancel">إلغاء النقل</button></div>';
+      el.querySelectorAll('button').forEach(b=>b.onclick=()=>transferControl(t.id,b.dataset.act));
+      transferEls.set(t.id,el);
+    }
+    const pct=t.total?Math.min(100,Math.round(t.received*100/t.total)):(t.done?100:0);
+    el.querySelector('.fname').textContent=(t.kind==='group'?'📁 ':'')+(t.finalName||t.name);
+    el.querySelector('.fmeta').textContent=fmt(t.received)+' / '+fmt(t.total);
+    el.querySelector('.bar i').style.width=pct+'%';
+    const [txt,cls]=transferStateText(t,pct);
+    const st=el.querySelector('.state');
+    if(st.textContent!==txt)st.textContent=txt;
+    st.className='state'+(cls?' '+cls:'');
+    const showPause=t.state==='active'||t.state==='preparing';
+    const showResume=t.state==='paused'||t.state==='failed';
+    const showCancel=!t.done&&t.state!=='cancelled';
+    el.querySelector('[data-act="pause"]').style.display=showPause?'':'none';
+    el.querySelector('[data-act="resume"]').style.display=showResume?'':'none';
+    el.querySelector('[data-act="cancel"]').style.display=showCancel?'':'none';
+    box.appendChild(el); // reorders without recreating the row
+  }
+  for(const [id,el] of transferEls){
+    if(!seen.has(id)){el.remove();transferEls.delete(id)}
+  }
+}
+function renderFiles(s){
+  const box=$('files');
+  if(!s.files.length){
+    if(!filesEmptyShown){fileEls.clear();box.innerHTML='<div class="empty">المجلد فاضي لحد دلوقتي.</div>';filesEmptyShown=true}
+    return;
+  }
+  if(filesEmptyShown){box.innerHTML='';filesEmptyShown=false}
+  const seen=new Set();
+  for(const f of s.files){
+    const key=f.name+'|'+f.at+'|'+f.size;
+    seen.add(key);
+    let el=fileEls.get(key);
+    if(!el){
+      el=document.createElement('div');el.className='item';
+      el.innerHTML='<div class="top"><span class="fname"></span><span class="fmeta"></span></div>';
+      el.querySelector('.fname').textContent=f.name;
+      el.querySelector('.fmeta').textContent=fmt(f.size)+' · '+new Date(f.at*1000).toLocaleString('ar-EG');
+      fileEls.set(key,el);
+    }
+    box.appendChild(el);
+  }
+  for(const [key,el] of fileEls){
+    if(!seen.has(key)){el.remove();fileEls.delete(key)}
+  }
+}
+function renderSpeedDiag(s){
+  const d=s.speed||{};
+  let txt='';
+  if(d.band&&d.band!=='غير معروف'){
+    txt='شبكة الموبايل: <b>'+esc(d.band)+'</b>'
+      +(d.linkMbps?' · سرعة الرابط '+d.linkMbps+' Mbps':'')
+      +(d.rssi?' · الإشارة '+d.rssi+' dBm':'')
+      +(d.lastSpeedBps?' · آخر سرعة نقل '+fmt(d.lastSpeedBps)+'/ث':'')
+      +'<br>'+esc(d.advice||'');
+  }else if(d.advice){
+    txt=esc(d.advice);
+  }
+  if(txt!==lastSpeedText){lastSpeedText=txt;$('speedDiag').innerHTML=txt}
+}
+async function openExplorer(){
+  const m=$('explorerMsg');
+  m.textContent='بنفتح ملفات الموبايل في مستكشف ويندوز…';
+  try{
+    const r=await (await fetch('/v1/explorer/open',{method:'POST'})).json();
+    m.textContent=r.ok
+      ?'اتفتح مستكشف ويندوز على ملفات موبايلك. انسخ أي ملف أو مجلد منه على الكمبيوتر وهيتنزّل من الموبايل على طول (لازم تصفح الملفات يكون مفعّل على الموبايل). الملفات أكبر من 50 ميجا نزّلها من قسم «ملفات الموبايل» هنا.'
+      :(r.error||'تعذر فتح مستكشف ويندوز.');
+  }catch(e){m.textContent='تعذر فتح مستكشف ويندوز. جرّب تاني.'}
+}
+
 async function tick(){
   try{
     const s=await (await fetch('/v1/status')).json();
@@ -334,17 +460,9 @@ async function tick(){
       :(s.lastPhone?('الموبايل مش متصل دلوقتي ('+s.lastPhone+'، آخر اتصال '+ago(Math.max(0,s.now-s.lastSeen))+') — هيتصل لوحده أول ما يرجع على نفس الشبكة'):'بانتظار الموبايل — امسح QR مرة واحدة وهيتصل لوحده بعد كده');
     renderUpdate(s.update);
     $('meta').innerHTML='الكمبيوتر: <b>'+esc(s.pcName)+'</b><br>عناوين الشبكة: <b>'+s.hosts.join(' ، ')+'</b><br>بصمة التشفير: <b>'+esc((s.fingerprint||'').slice(0,16))+'…</b><br>مجلد الاستقبال: <b>'+esc(s.folder)+'</b>';
-    const act=s.transfers.filter(t=>!t.done||(s.now-t.updatedAt)<20);
-    $('transfers').innerHTML=act.length?act.map(t=>{
-      const pct=t.total?Math.min(100,Math.round(t.received*100/t.total)):100;
-      const st=t.failed?'<div class="state err">'+esc(t.failed)+' — دوس إرسال تاني وهيكمّل من حيث وقف</div>'
-        :t.done?'<div class="state ok">وصل بنجاح</div>'
-        :'<div class="state">بيتنقل دلوقتي… '+pct+'٪'+(t.speedBps?' بسرعة '+fmt(t.speedBps)+'/ث · فاضل '+eta(t):'')+'</div>';
-      return '<div class="item"><div class="top"><span class="fname">'+esc(t.finalName||t.name)+'</span><span class="fmeta">'+fmt(t.received)+' / '+fmt(t.total)+'</span></div><div class="bar"><i style="width:'+pct+'%"></i></div>'+st+'</div>';
-    }).join(''):'<div class="empty"><div class="big" aria-hidden="true">◎</div>لسه ما فيش ملفات بتتنقل.</div>';
-    $('files').innerHTML=s.files.length?s.files.map(f=>
-      '<div class="item"><div class="top"><span class="fname">'+esc(f.name)+'</span><span class="fmeta">'+fmt(f.size)+' · '+new Date(f.at*1000).toLocaleString('ar-EG')+'</span></div></div>'
-    ).join(''):'<div class="empty">المجلد فاضي لحد دلوقتي.</div>';
+    renderTransfers(s);
+    renderFiles(s);
+    renderSpeedDiag(s);
   }catch(e){}
 }
 let phonePath='root',phoneEntries=[],phoneLoaded=false,phoneBusy=false,phoneAttempted=false,phonePendingRefresh=false;
@@ -417,8 +535,8 @@ function phoneSearchInput(){
   },350);
 }
 function openPhoneDir(id,name){phoneStack.push({path:id,name});phoneQuery='';$('phoneSearch').value='';loadPhone(id)}
-function toggleSel(id,name,size,checked){
-  if(checked)phoneSel.set(id,{id,name,size});else phoneSel.delete(id);
+function toggleSel(id,name,size,checked,isDir){
+  if(checked)phoneSel.set(id,{id,name,size,isDir:!!isDir});else phoneSel.delete(id);
   updateDownloadBtn();
   const card=document.querySelector('[data-card="'+CSS.escape(id)+'"]');
   if(card)card.classList.toggle('sel',checked);
@@ -449,10 +567,10 @@ function thumbError(img){
   // Retry with cache-busting, then keep a labeled placeholder that
   // the refresh button re-requests.
   const tries=+(img.dataset.tries||0);
-  if(tries<3){
+  if(tries<8){
     img.dataset.tries=tries+1;
     setTimeout(()=>{img.src=img.dataset.src+'&r='+(tries+1)+'&t='+Date.now()},
-      1500*(tries+1));
+      Math.min(1500*(tries+1),8000));
   }else{
     img.dataset.failed='1';
     const ph=img.parentElement.querySelector('.ph');
@@ -469,10 +587,10 @@ function renderPhoneList(){
   const list=phoneEntries;
   const grid=list.some(e=>e.thumb);
   $('phoneList').innerHTML=(grid?'<div class="phone-grid">':'')+list.map(e=>{
-    const meta=e.isDir?'مجلد':(fmt(e.size)+(e.at?' · '+new Date(e.at*1000).toLocaleDateString('ar-EG'):''));
-    const check=e.isDir?'':'<input type="checkbox" '+(phoneSel.has(e.id)?'checked':'')
-      +' onchange="toggleSel(this.dataset.id,this.dataset.name,+this.dataset.size,this.checked)"'
-      +' data-id="'+esc(e.id)+'" data-name="'+esc(e.name)+'" data-size="'+e.size+'" aria-label="اختيار '+esc(e.name)+'">';
+    const meta=e.isDir?'مجلد — علّم المربع عشان تنزّله كله بملفاته':(fmt(e.size)+(e.at?' · '+new Date(e.at*1000).toLocaleDateString('ar-EG'):''));
+    const check='<input type="checkbox" '+(phoneSel.has(e.id)?'checked':'')
+      +' onchange="toggleSel(this.dataset.id,this.dataset.name,+this.dataset.size,this.checked,this.dataset.isdir==\'1\')"'
+      +' data-id="'+esc(e.id)+'" data-name="'+esc(e.name)+'" data-size="'+e.size+'" data-isdir="'+(e.isDir?1:0)+'" aria-label="اختيار '+esc(e.name)+(e.isDir?' (مجلد كامل)':'')+'">';
     if(e.thumb&&!e.isDir){
       const src='/v1/phone/thumb?id='+encodeURIComponent(e.id)+'&at='+e.at;
       return '<div class="phone-card'+(phoneSel.has(e.id)?' sel':'')+'" data-card="'+esc(e.id)+'">'+check
@@ -509,7 +627,7 @@ async function downloadSelected(){
     const r=await (await fetch('/v1/phone/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items})})).json();
     if(r.ok){
       phoneSel.clear();renderPhoneList();
-      $('phoneState').textContent='بدأ تنزيل '+r.queued+' ملف — هتشوف التقدم في «النقل الآن» فوق، والملفات هتوصل لمجلد الاستقبال.';
+      $('phoneState').textContent='بدأ تنزيل '+r.queued+' عنصر (ملفات ومجلدات) — هتشوف التقدم في «النقل الآن» فوق، وتقدر توقف مؤقتًا أو تلغي من هناك، والملفات هتوصل لمجلد الاستقبال بنفس ترتيب مجلداتها.';
     }else $('phoneState').textContent='تعذر طلب التنزيل. جرّب تاني.';
   }catch(e){$('phoneState').textContent='تعذر طلب التنزيل. جرّب تاني.'}
   updateDownloadBtn();tick();
