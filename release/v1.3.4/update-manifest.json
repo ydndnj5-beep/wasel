@@ -1,0 +1,17 @@
+{
+  "app": "wasel",
+  "version": "1.3.4",
+  "versionCode": 8,
+  "notes": "واصل 1.3.4: برنامج الويندوز بقى نافذة مستقلة على الجهاز (مش كروم ومفيش CMD)، الموبايل بيتعرف على الكمبيوتر ويتصل بيه تلقائيًا من غير اكتشاف يدوي، وواجهة هادية ثابتة من غير رعشة.",
+  "publishedAt": "2026-12-28T15:30:55Z",
+  "windows": {
+    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.3.4/Wasel-Windows.exe",
+    "sha256": "ede17518c66dec6bbd19c1fff725731f167b2c85ff6335315023d281bf7fce81",
+    "size": 7327232
+  },
+  "android": {
+    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.3.4/Wasel-Android.apk",
+    "sha256": "45ee4c0a2e21f581573e2777fd273818012589230a6c353ed0febb97e6e7ebcf",
+    "size": 394453
+  }
+}
