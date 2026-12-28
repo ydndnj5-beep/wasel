@@ -20,6 +20,15 @@
     <!-- In-app updates: download the new APK, verify it, hand it to the
          system installer for one confirmation tap. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Keep-connected foreground service (v1.5.0): session survives
+         screen-off. dataSync type + matching permission (Android 14+),
+         wake/wifi locks only while the service runs, notification
+         permission asked when the user enables «إبقاء الاتصال». -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
@@ -46,6 +55,11 @@
             android:authorities="app.wasel.transfer.apkprovider"
             android:exported="false"
             android:grantUriPermissions="true" />
+
+        <service
+            android:name=".ConnectionService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <activity
             android:name=".ScanActivity"

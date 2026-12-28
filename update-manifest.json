@@ -1,17 +1,17 @@
 {
   "app": "wasel",
-  "version": "1.3.3",
-  "versionCode": 7,
-  "notes": "واصل 1.3.3: لوجو وعلامة مميزة — حرف «و» منحنى اتصال بين الكمبيوتر والموبايل ونقطة الملف الليمونية. وضمان محلي مؤكد: التطبيق بيرفض أي عنوان بره الشبكة المحلية قبل الاتصال، فالنقل مش بيسحب من الباقة أبدًا. شارة «نقل محلي 100%» في البرنامجين.",
-  "publishedAt": "2026-12-28T08:52:25Z",
+  "version": "1.5.1",
+  "versionCode": 12,
+  "notes": "واصل 1.5.1: سرعة نقل قصوى — إرسال متوازي وbuffers كبيرة وضبط شبكة، مع سرعة ووقت متبقي على الجهازين. لأسرع نتيجة استخدم واي فاي 5GHz وقرّب من الراوتر. يشمل إصلاحات 1.5.0.",
+  "publishedAt": "2026-12-28T17:35:31Z",
   "windows": {
-    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.3.3/Wasel-Windows.exe",
-    "sha256": "1b7cb051d2c72dfc7965273189bf1ea59cf4ea965629831cc3d1795e44944702",
-    "size": 6903296
+    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.5.1/Wasel-Windows.exe",
+    "sha256": "6a6e4e8a30368124698658f7a7e50c7554f991fde956a463a0ae020f94e56830",
+    "size": 7396352
   },
   "android": {
-    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.3.3/Wasel-Android.apk",
-    "sha256": "c386f0dde78751da3cf925ac53cb04cb02331db6abbf2539fa572356f750ce49",
-    "size": 394453
+    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.5.1/Wasel-Android.apk",
+    "sha256": "0c3cdf6f13bc7fab042be6b6cfb8f8833a95593fb2ecdb48a1112a402ce7038e",
+    "size": 410837
   }
 }

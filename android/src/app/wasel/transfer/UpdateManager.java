@@ -25,8 +25,8 @@ import java.security.MessageDigest;
  */
 final class UpdateManager {
 
-    static final int CURRENT_VERSION_CODE = 10;
-    static final String CURRENT_VERSION_NAME = "1.4.0";
+    static final int CURRENT_VERSION_CODE = 12;
+    static final String CURRENT_VERSION_NAME = "1.5.1";
 
     /** Embedded update source (GitHub Releases). Hidden from the user:
      *  the updates card is one button, no link handling at all. */
@@ -171,7 +171,7 @@ final class UpdateManager {
             if (parent != null) parent.mkdirs();
             try (InputStream in = c.getInputStream();
                  FileOutputStream out = new FileOutputStream(dest)) {
-                byte[] buf = new byte[128 * 1024];
+                byte[] buf = new byte[1 << 20];
                 int n;
                 while ((n = in.read(buf)) != -1) {
                     out.write(buf, 0, n);

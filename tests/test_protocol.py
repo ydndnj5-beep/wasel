@@ -218,7 +218,7 @@ def main():
         status, body = dash_req("/v1/status")
         st = json.loads(body)
         assert len(st["files"]) >= 4 and st["lastPhone"] == "هاتف تجريبي", st
-        assert st["version"] == "1.4.0" and st["phoneConnected"] is True, st
+        assert st["version"] == "1.5.1" and st["phoneConnected"] is True, st
         assert st["tls"] is True and st["fingerprint"] == fingerprint, st
         assert "manifestUrl" not in st["update"], st["update"]
         print(f"PASS dashboard status: {len(st['files'])} files, phone connected live over TLS, v{st['version']}")
@@ -333,24 +333,72 @@ def main():
                               data=json.dumps({"browseEnabled": True}).encode())
         assert status == 401, status
 
-        def simulate_phone(enabled, entries=None):
-            """Poll once, answer a list command like the Android app."""
+        JPEG = b"\xff\xd8\xff\xe0" + os.urandom(4000) + b"\xff\xd9"
+        BIG = [{"id": f"media:images:{i}", "name": f"صورة-{i}.jpg",
+                "isDir": False, "size": 1000 + i, "at": 1700000000 + i,
+                "kind": "image", "thumb": True} for i in range(2000)]
+        CATS = {
+            "root": [
+                {"id": "media:images", "name": "الصور", "isDir": True, "size": 0, "at": 0, "kind": "folder"},
+                {"id": "media:video", "name": "الفيديو", "isDir": True, "size": 0, "at": 0, "kind": "folder"},
+                {"id": "media:audio", "name": "الصوت", "isDir": True, "size": 0, "at": 0, "kind": "folder"},
+                {"id": "media:downloads", "name": "التنزيلات", "isDir": True, "size": 0, "at": 0, "kind": "folder"},
+                {"id": "media:docs", "name": "المستندات", "isDir": True, "size": 0, "at": 0, "kind": "folder"},
+            ],
+            "media:images": BIG,
+            "media:video": [{"id": "media:video:7", "name": "فيديو.mp4", "isDir": False,
+                             "size": 9999, "at": 1700000100, "kind": "video", "thumb": True}],
+            "media:audio": [{"id": "media:audio:8", "name": "أغنية.mp3", "isDir": False,
+                             "size": 555, "at": 1700000101, "kind": "audio"}],
+            "media:downloads": [
+                {"id": "media:downloads:42", "name": "تقرير.pdf", "isDir": False,
+                 "size": 1234, "at": 1700000000, "kind": "doc"},
+                {"id": "dl-file:xyz", "name": "برنامج.apk", "isDir": False,
+                 "size": 777, "at": 1700000002, "kind": "doc"},
+            ],
+            "media:docs": [{"id": "media:docs:9", "name": "تقرير-نهائي.docx", "isDir": False,
+                            "size": 222, "at": 1700000102, "kind": "doc"}],
+        }
+
+        def simulate_phone(enabled, entries=None, rounds=1):
+            """Long-poll and answer commands like the Android service."""
+            def answer(cmd):
+                if cmd["type"] in ("list", "search"):
+                    if not enabled:
+                        res = {"ok": False, "error": "browse_disabled",
+                               "path": cmd.get("path", "root")}
+                    elif cmd["type"] == "search":
+                        q = cmd.get("query", "")
+                        hits = [e for cat in CATS.values() for e in cat
+                                if not e["isDir"] and q in e["name"]]
+                        off, lim = cmd.get("offset", 0), cmd.get("limit", 120)
+                        res = {"ok": True, "path": "search", "total": len(hits),
+                               "offset": off, "entries": hits[off:off + lim]}
+                    else:
+                        all_e = entries if entries is not None else CATS.get(cmd["path"], [])
+                        off, lim = cmd.get("offset", 0), cmd.get("limit", 120)
+                        res = {"ok": True, "path": cmd["path"], "total": len(all_e),
+                               "offset": off, "entries": all_e[off:off + lim]}
+                    res["id"] = cmd["id"]
+                    phone_req("/v1/phone/result", tok3, fp3, "POST",
+                              data=json.dumps(res).encode())
+                elif cmd["type"] == "thumb":
+                    if not enabled or ".." in cmd.get("fileId", ""):
+                        phone_req(f"/v1/phone/blob?id={cmd['id']}", tok3, fp3,
+                                  "POST", {"X-Wasel-Error": "bad_id"}, b"")
+                    else:
+                        phone_req(f"/v1/phone/blob?id={cmd['id']}", tok3, fp3,
+                                  "POST", {"Content-Type": "image/jpeg"}, JPEG)
+                return cmd
             def run():
-                for _ in range(50):
+                got = []
+                for _ in range(rounds):
                     st_, bd = phone_req("/v1/phone/poll", tok3, fp3, "POST",
                                         data=json.dumps({"browseEnabled": enabled}).encode())
-                    cmd = json.loads(bd).get("command")
-                    if cmd:
-                        if cmd["type"] == "list":
-                            res = ({"ok": True, "path": cmd["path"], "entries": entries or []}
-                                   if enabled else
-                                   {"ok": False, "error": "browse_disabled", "path": cmd["path"]})
-                            res["id"] = cmd["id"]
-                            phone_req("/v1/phone/result", tok3, fp3, "POST",
-                                      data=json.dumps(res).encode())
-                        return cmd
-                    time.sleep(0.1)
-                return None
+                    cmds = json.loads(bd).get("commands") or []
+                    for cmd in cmds:
+                        got.append(answer(cmd))
+                return got
             t = threading.Thread(target=run, daemon=True)
             t.start()
             return t
@@ -364,20 +412,64 @@ def main():
         assert status == 200 and r["ok"] is False and r["state"] == "disabled", r
         print("PASS phone browsing refused while consent toggle is OFF")
 
-        # browsing ON -> listing comes back with opaque ids
-        entries = [
-            {"id": "media:images", "name": "الصور", "isDir": True, "size": 0, "at": 0, "kind": "folder"},
-            {"id": "media:downloads:42", "name": "تقرير.pdf", "isDir": False,
-             "size": 1234, "at": 1700000000, "kind": "doc"},
-        ]
-        simulate_phone(True, entries)
+        # browsing ON -> every category opens, incl. Downloads (v1.5 fix)
+        for path, expect in [("root", 5), ("media:video", 1), ("media:audio", 1),
+                             ("media:downloads", 2), ("media:docs", 1)]:
+            simulate_phone(True)
+            status, body = dash_req("/v1/phone/list", "POST",
+                                    {"Content-Type": "application/json"},
+                                    json.dumps({"path": path, "refresh": True}).encode())
+            r = json.loads(body)
+            assert r["ok"] is True and r["total"] == expect, (path, r)
+        print("PASS every category opens incl. Downloads with opaque ids")
+
+        # pagination + latency on a 2000-item folder: first page fast
+        simulate_phone(True)
+        t0 = time.time()
         status, body = dash_req("/v1/phone/list", "POST",
                                 {"Content-Type": "application/json"},
-                                json.dumps({"path": "root"}).encode())
+                                json.dumps({"path": "media:images", "offset": 0,
+                                            "limit": 120, "refresh": True}).encode())
+        page_ms = (time.time() - t0) * 1000
         r = json.loads(body)
-        assert r["ok"] is True and len(r["entries"]) == 2, r
-        assert r["entries"][1]["id"] == "media:downloads:42", r
-        print("PASS phone folder listing over pinned TLS with opaque ids")
+        assert r["ok"] and len(r["entries"]) == 120 and r["total"] == 2000, r["total"]
+        assert r["entries"][0]["thumb"] is True
+        simulate_phone(True)
+        status, body = dash_req("/v1/phone/list", "POST",
+                                {"Content-Type": "application/json"},
+                                json.dumps({"path": "media:images", "offset": 1880,
+                                            "limit": 120}).encode())
+        r = json.loads(body)
+        assert len(r["entries"]) == 120 and r["entries"][-1]["id"] == "media:images:1999", r
+        print(f"PASS pagination over 2000 items; first page in {page_ms:.0f}ms")
+
+        # phone-side search across categories
+        simulate_phone(True)
+        status, body = dash_req("/v1/phone/list", "POST",
+                                {"Content-Type": "application/json"},
+                                json.dumps({"path": "root", "query": "تقرير"}).encode())
+        r = json.loads(body)
+        names = [e["name"] for e in r["entries"]]
+        assert r["ok"] and "تقرير.pdf" in names and "تقرير-نهائي.docx" in names, r
+        print("PASS phone-side search finds files across categories")
+
+        # thumbnails + preview over the pinned channel; auth + traversal
+        status, _ = phone_req("/v1/phone/blob?id=x", "wrong", fp3, "POST", data=b"x")
+        assert status == 401, status
+        for variant in ("thumb", "preview"):
+            simulate_phone(True)
+            status, body = dash_req(
+                f"/v1/phone/thumb?v={variant}&id=media%3Aimages%3A5&at=1700000005")
+            assert status == 200 and body[:3] == b"\xff\xd8\xff", (variant, status)
+        print("PASS thumbnail + preview JPEGs served; blob endpoint token-gated")
+        simulate_phone(True)
+        status, _ = dash_req("/v1/phone/thumb?id=..%2F..%2Fetc%2Fpasswd&at=1")
+        assert status == 404, status
+        print("PASS traversal thumbnail id refused by the phone")
+        simulate_phone(False)
+        status, _ = dash_req("/v1/phone/thumb?id=media%3Aimages%3A999&at=9")
+        assert status == 404, status
+        print("PASS thumbnail refused while consent toggle is OFF")
 
         # download selected: PC queues, phone streams via resumable upload
         pull_content = os.urandom(300_000)
@@ -406,6 +498,7 @@ def main():
         assert status == 200 and "إغلاق البرنامج" in html, "quit control missing"
         assert "infinite" not in html, "looping/pulsing animation still in dashboard"
         assert "ملفات الموبايل" in html and "تنزيل المحدد" in html, "phone files section missing"
+        assert "phone-grid" in html and "lightbox" in html and "عرض المزيد" in html, "thumb grid/lightbox missing"
         assert "⟳ تحديث" in html and "F5" in html, "refresh button/shortcut missing"
         print("PASS dashboard calm (no looping animation) with quit control")
 

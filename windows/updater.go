@@ -303,7 +303,7 @@ func downloadVerified(asset updateAsset, destPath string, progress func(done, to
 		return fmt.Errorf("تعذر حفظ التحديث جنب البرنامج — جرّب تنقل البرنامج لمجلد تقدر تكتب فيه")
 	}
 	hash := sha256.New()
-	buf := make([]byte, 256*1024)
+	buf := make([]byte, 1<<20)
 	var done int64
 	for {
 		n, rerr := resp.Body.Read(buf)

@@ -87,7 +87,7 @@ def main():
     server = subprocess.Popen([EXE], env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True)
     try:
-        wait_status(lambda st: st["version"] == "1.4.0" and st["tls"] is True, "initial start")
+        wait_status(lambda st: st["version"] == "1.5.1" and st["tls"] is True, "initial start")
         req("/v1/update/check", "POST", b"")
         wait_status(lambda st: st["update"]["state"] == "available", "update available")
         print("PASS self-update: v9.9.9 detected from manifest")

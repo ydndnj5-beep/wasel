@@ -43,6 +43,8 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Wasel — واصل. The whole product in one screen:
@@ -57,6 +59,8 @@ public class MainActivity extends Activity {
     private static final int REQ_CAMERA = 12;
     private static final int REQ_BROWSE_FOLDER = 13;
     private static final int REQ_MEDIA_PERM = 14;
+    private static final int REQ_DOWNLOADS_FOLDER = 15;
+    private static final int REQ_NOTIF_PERM = 16;
 
     private static final class Picked {
         Uri uri;
@@ -115,6 +119,8 @@ public class MainActivity extends Activity {
     private TextView resultText;
     private Button refreshButton;
     private Switch browseSwitch;
+    private Switch keepSwitch;
+    private Button downloadsFolderButton;
     private TextView browseStatus;
     private Button browseFolderButton;
 
@@ -129,6 +135,7 @@ public class MainActivity extends Activity {
         refreshFilesUi();
         registerNetworkWatcher();
         if (pairing != null) reconnect(false);
+        ConnectionService.ensureRunning(this);
         checkForUpdate(false);
     }
 
@@ -255,6 +262,26 @@ public class MainActivity extends Activity {
         deviceCard.addView(refreshButton, Ui.matchWrap());
         Ui.margins(refreshButton, this, 0, 10, 0, 0);
 
+        // Keep-connected (v1.5.0): a foreground service holds the
+        // session so locking the screen no longer disconnects
+        // browsing/transfers. User-controlled, stoppable from the
+        // notification too.
+        keepSwitch = new Switch(this);
+        keepSwitch.setText("إبقاء الاتصال حتى والشاشة مقفولة");
+        keepSwitch.setTextSize(15.5f);
+        keepSwitch.setTextColor(Ui.TEXT);
+        keepSwitch.setChecked(ConnectionService.keepConnected(this));
+        keepSwitch.setMinHeight(Ui.dp(this, 52));
+        keepSwitch.setOnCheckedChangeListener((v, checked) -> onKeepToggled(checked));
+        deviceCard.addView(keepSwitch, Ui.matchWrap());
+        Ui.margins(keepSwitch, this, 0, 6, 0, 0);
+        TextView keepSub = Ui.text(this,
+                "بيشغّل خدمة اتصال صغيرة بإشعار ثابت، فالنقل والتصفح يفضلوا شغالين "
+                        + "حتى لو قفلت الشاشة. اقفله لو عايز توفر البطارية — الاتصال هيرجع "
+                        + "لوحده أول ما تفتح التطبيق.",
+                12.5f, Ui.MUTED, false);
+        deviceCard.addView(keepSub, Ui.matchWrap());
+
         // Files card
         LinearLayout filesCard = card(root, 16);
         filesCard.addView(Ui.text(this, "ملفاتك", 18, Ui.TEXT, true), Ui.matchWrap());
@@ -329,6 +356,17 @@ public class MainActivity extends Activity {
         browseFolderButton.setOnClickListener(v -> pickBrowseFolder());
         browseCard.addView(browseFolderButton, Ui.matchWrap());
         Ui.margins(browseFolderButton, this, 0, 8, 0, 0);
+
+        downloadsFolderButton = Ui.ghostButton(this, "اختيار مجلد التنزيلات (Download)");
+        downloadsFolderButton.setOnClickListener(v -> pickDownloadsFolder());
+        browseCard.addView(downloadsFolderButton, Ui.matchWrap());
+        Ui.margins(downloadsFolderButton, this, 0, 8, 0, 0);
+        TextView dlSub = Ui.text(this,
+                "أندرويد بيحجب ملفات مجلد التنزيلات عن التطبيقات، فاختار مجلد "
+                        + "Download مرة واحدة من هنا عشان يفتح كامل على الكمبيوتر.",
+                12.5f, Ui.MUTED, false);
+        browseCard.addView(dlSub, Ui.matchWrap());
+        Ui.margins(dlSub, this, 0, 6, 0, 0);
 
         browseStatus = Ui.text(this, "", 13.5f, Ui.MUTED, false);
         browseCard.addView(browseStatus, Ui.matchWrap());
@@ -595,6 +633,7 @@ public class MainActivity extends Activity {
     }
 
     private void forgetPairing() {
+        ConnectionService.stop(this);
         pairing = null;
         connected = false;
         authFailed = false;
@@ -648,6 +687,7 @@ public class MainActivity extends Activity {
         fingerprintFailed = false;
         savePairing();
         refreshStatusUi();
+        ConnectionService.ensureRunning(this);
         reconnect(true);
     }
 
@@ -807,7 +847,19 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (resultCode != RESULT_OK || data == null) return;
-        if (requestCode == REQ_BROWSE_FOLDER) {
+        if (requestCode == REQ_DOWNLOADS_FOLDER) {
+            Uri tree = data.getData();
+            if (tree != null) {
+                try {
+                    getContentResolver().takePersistableUriPermission(tree,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Exception ignored) {
+                }
+                prefs().edit().putString("downloads_tree_uri", tree.toString()).apply();
+                toast("تمام، مجلد التنزيلات بقى بيفتح كامل على الكمبيوتر");
+                refreshBrowseUi();
+            }
+        } else if (requestCode == REQ_BROWSE_FOLDER) {
             Uri tree = data.getData();
             if (tree != null) {
                 try {
@@ -872,8 +924,15 @@ public class MainActivity extends Activity {
         f.size = tmp.length();
     }
 
+    private static String etaText(long secs) {
+        if (secs < 60) return secs + " ثانية";
+        if (secs < 3600) return (secs / 60) + " دقيقة و " + (secs % 60) + " ثانية";
+        return (secs / 3600) + " ساعة و " + (secs % 3600 / 60) + " دقيقة";
+    }
+
     private void sendAll() {
         if (sending || pairing == null) return;
+        ConnectionService.ensureRunning(this);
         sending = true;
         resultText.setVisibility(View.GONE);
         progressBox.setVisibility(View.VISIBLE);
@@ -886,65 +945,91 @@ public class MainActivity extends Activity {
         for (Picked f : files) if (!"done".equals(f.state)) queue.add(f);
 
         io.execute(() -> {
-            int doneCount = 0;
+            // Up to 3 files in parallel: on a fast LAN several streams
+            // fill the link far better than one, especially with many
+            // small files. Aggregate progress/speed/ETA across all.
             long totalBytes = 0;
             for (Picked f : queue) totalBytes += Math.max(0, f.size);
-            long finishedBytes = 0;
-
+            final long total = Math.max(1, totalBytes);
+            AtomicLong sentTotal = new AtomicLong();
+            AtomicInteger doneCount = new AtomicInteger();
+            AtomicLong lastUi = new AtomicLong();
+            long startedAt = System.nanoTime();
+            ExecutorService pool = Executors.newFixedThreadPool(3);
+            java.util.concurrent.CountDownLatch latch =
+                    new java.util.concurrent.CountDownLatch(queue.size());
             for (Picked f : queue) {
-                final long base = finishedBytes;
-                final long total = Math.max(1, totalBytes);
-                try {
-                    ensureSize(f);
-                    runOnUiThread(() -> {
-                        f.state = "sending";
-                        refreshFilesUi();
-                    });
-                    // One automatic retry: resume makes the second attempt cheap.
-                    Exception lastError = null;
-                    for (int attempt = 0; attempt < 2; attempt++) {
-                        try {
-                            client.upload(pairing, f.transferId, f.name, f.size,
-                                    () -> getContentResolver().openInputStream(f.uri),
-                                    (sent, size, speed) -> runOnUiThread(() -> {
-                                        f.sent = sent;
-                                        Ui.smoothProgress(progressBar, (int) ((base + sent) * 1000 / total));
-                                        progressText.setText("بيتنقل: " + f.name + " · "
-                                                + Ui.fmtSize(sent) + " / " + Ui.fmtSize(size)
-                                                + (speed > 0 ? " · " + Ui.fmtSize(speed) + "/ث" : ""));
-                                    }));
-                            lastError = null;
-                            break;
-                        } catch (Exception e) {
-                            lastError = e;
-                        }
-                    }
-                    if (lastError != null) throw lastError;
-                    f.state = "done";
-                    f.sent = f.size;
-                    doneCount++;
-                } catch (Exception e) {
-                    f.state = "failed";
-                    f.error = String.valueOf(e.getMessage());
-                    if (WaselClient.isFingerprintMismatch(e)) {
+                pool.execute(() -> {
+                    try {
+                        ensureSize(f);
                         runOnUiThread(() -> {
-                            fingerprintFailed = true;
-                            connected = false;
-                            refreshStatusUi();
+                            f.state = "sending";
+                            refreshFilesUi();
                         });
+                        Exception lastError = null;
+                        for (int attempt = 0; attempt < 2; attempt++) {
+                            final long[] prev = {0};
+                            try {
+                                client.upload(pairing, f.transferId, f.name, f.size,
+                                        () -> getContentResolver().openInputStream(f.uri),
+                                        (sent, size, speed) -> {
+                                            long delta = sent - prev[0];
+                                            if (delta < 0) delta = sent;
+                                            prev[0] = sent;
+                                            long agg = sentTotal.addAndGet(delta);
+                                            long now = System.nanoTime();
+                                            if (agg < total && now - lastUi.get() < 200_000_000L) return;
+                                            lastUi.set(now);
+                                            double secs = (now - startedAt) / 1e9;
+                                            long aggSpeed = secs > 0.3 ? (long) (agg / secs) : speed;
+                                            long eta = aggSpeed > 0 ? (total - agg) / aggSpeed : 0;
+                                            runOnUiThread(() -> {
+                                                f.sent = sent;
+                                                Ui.smoothProgress(progressBar,
+                                                        (int) (agg * 1000 / total));
+                                                progressText.setText("بيتنقل: "
+                                                        + Ui.fmtSize(agg) + " / " + Ui.fmtSize(total)
+                                                        + (aggSpeed > 0 ? " · " + Ui.fmtSize(aggSpeed)
+                                                                + "/ث · فاضل " + etaText(eta) : ""));
+                                            });
+                                        });
+                                lastError = null;
+                                break;
+                            } catch (Exception e) {
+                                lastError = e;
+                                sentTotal.addAndGet(-prev[0]);
+                            }
+                        }
+                        if (lastError != null) throw lastError;
+                        f.state = "done";
+                        f.sent = f.size;
+                        doneCount.incrementAndGet();
+                    } catch (Exception e) {
+                        f.state = "failed";
+                        f.error = String.valueOf(e.getMessage());
+                        if (WaselClient.isFingerprintMismatch(e)) {
+                            runOnUiThread(() -> {
+                                fingerprintFailed = true;
+                                connected = false;
+                                refreshStatusUi();
+                            });
+                        }
+                    } finally {
+                        runOnUiThread(this::refreshFilesUi);
+                        latch.countDown();
                     }
-                }
-                finishedBytes += Math.max(0, f.size);
-                runOnUiThread(this::refreshFilesUi);
+                });
             }
+            try { latch.await(); } catch (InterruptedException ignored) { }
+            pool.shutdown();
 
-            final int done = doneCount;
+            final int done = doneCount.get();
             final int all = queue.size();
             runOnUiThread(() -> {
                 sending = false;
                 progressBox.setVisibility(View.GONE);
                 resultText.setVisibility(View.VISIBLE);
-                    Ui.popIn(resultText);
+                Ui.popIn(resultText);
                 if (done == all) {
                     resultText.setTextColor(Ui.LIME);
                     resultText.setText("وصلت كل الملفات إلى " + pairing.name
@@ -966,7 +1051,10 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         foreground = true;
-        startBrowsePolling();
+        if (keepSwitch != null) {
+            keepSwitch.setChecked(ConnectionService.keepConnected(this));
+        }
+        ConnectionService.ensureRunning(this);
         // Returning to the app: recognize the paired computer again
         // automatically, including rediscovery if its IP changed.
         reconnectAttempts = 0;
@@ -1215,7 +1303,10 @@ public class MainActivity extends Activity {
             browseStatus.setTextColor(Ui.AMBER);
         } else {
             browseStatus.setText("التصفح مفعّل — افتح قسم «ملفات الموبايل» في برنامج الكمبيوتر "
-                    + "واختار اللي عايز تنزّله.");
+                    + "واختار اللي عايز تنزّله."
+                    + (prefs().getString("downloads_tree_uri", null) == null
+                            ? " ولو مجلد التنزيلات ظهر ناقص، دوس «اختيار مجلد التنزيلات» مرة واحدة."
+                            : " مجلد التنزيلات مربوط وبيفتح كامل."));
             browseStatus.setTextColor(Ui.LIME);
         }
         if (browseSwitch != null && browseSwitch.isChecked() != browseEnabled()) {
@@ -1232,84 +1323,43 @@ public class MainActivity extends Activity {
         });
     }
 
-    /**
-     * Polls the paired PC for browse/download commands while the app is
-     * in the foreground and connected. Consent is enforced here on the
-     * phone: with the toggle OFF every list/download is refused, even
-     * though the PC queued it.
-     */
-    private void startBrowsePolling() {
-        if (browsePolling) return;
-        browsePolling = true;
-        browseIo.execute(() -> {
-            while (foreground) {
-                try {
-                    if (pairing == null || !connected || sending) {
-                        Thread.sleep(2000);
-                        continue;
-                    }
-                    org.json.JSONObject cmd = client.pollCommand(pairing, browseEnabled());
-                    if (cmd == null) {
-                        Thread.sleep(1500);
-                        continue;
-                    }
-                    handleBrowseCommand(cmd);
-                } catch (Exception e) {
-                    try {
-                        Thread.sleep(3000);
-                    } catch (InterruptedException ie) {
-                        break;
-                    }
-                }
+    // Browse/search/thumbnail/download commands are executed by
+    // ConnectionService (foreground), so they keep working with the
+    // screen off. Consent is still enforced there on the phone.
+
+    private void onKeepToggled(boolean checked) {
+        prefs().edit().putBoolean("keep_connected", checked).apply();
+        if (checked) {
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                            != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(
+                        new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                        REQ_NOTIF_PERM);
             }
-            browsePolling = false;
-        });
+            ConnectionService.ensureRunning(this);
+            toast("تمام، الاتصال هيفضل شغال حتى والشاشة مقفولة");
+        } else {
+            ConnectionService.stop(this);
+            toast("اتقفل إبقاء الاتصال — هيشتغل وانت فاتح التطبيق بس");
+        }
     }
 
-    private void handleBrowseCommand(org.json.JSONObject cmd) {
-        String id = cmd.optString("id");
-        String type = cmd.optString("type");
-        try {
-            if (!browseEnabled()) {
-                if ("list".equals(type)) {
-                    org.json.JSONObject res = new org.json.JSONObject();
-                    res.put("ok", false);
-                    res.put("error", "browse_disabled");
-                    res.put("path", cmd.optString("path", "root"));
-                    client.postBrowseResult(pairing, id, res);
-                }
-                return;
+    private void pickDownloadsFolder() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        if (Build.VERSION.SDK_INT >= 26) {
+            try {
+                Uri initial = android.provider.DocumentsContract.buildDocumentUri(
+                        "com.android.externalstorage.documents",
+                        "primary:Download");
+                intent.putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,
+                        initial);
+            } catch (Exception ignored) {
             }
-            if ("list".equals(type)) {
-                setBrowseActivity("الكمبيوتر بيتصفح ملفاتك دلوقتي…");
-                org.json.JSONObject res;
-                try {
-                    res = PhoneFiles.list(this, cmd.optString("path", "root"), safTreeUri());
-                } catch (Exception e) {
-                    res = new org.json.JSONObject();
-                    res.put("ok", false);
-                    res.put("error", String.valueOf(e.getMessage()));
-                    res.put("path", cmd.optString("path", "root"));
-                }
-                client.postBrowseResult(pairing, id, res);
-                runOnUiThread(this::refreshBrowseUi);
-            } else if ("download".equals(type)) {
-                PhoneFiles.Opened opened = PhoneFiles.open(
-                        this, cmd.optString("fileId"), safTreeUri());
-                setBrowseActivity("الكمبيوتر بينزّل: " + opened.name);
-                String transferId = "pull-" + UUID.randomUUID().toString();
-                client.upload(pairing, transferId, opened.name, opened.size,
-                        () -> getContentResolver().openInputStream(opened.uri),
-                        (sent, size, speed) -> setBrowseActivity(
-                                "الكمبيوتر بينزّل: " + opened.name + " · "
-                                        + Ui.fmtSize(sent) + " / " + Ui.fmtSize(size)));
-                setBrowseActivity("وصل للكمبيوتر: " + opened.name);
-                runOnUiThread(() -> new Handler(Looper.getMainLooper())
-                        .postDelayed(this::refreshBrowseUi, 4000));
-            }
-        } catch (Exception e) {
-            setBrowseActivity("حصلت مشكلة أثناء تصفح/تنزيل ملف: " + e.getMessage());
         }
+        startActivityForResult(intent, REQ_DOWNLOADS_FOLDER);
     }
 
     private void toast(String msg) {

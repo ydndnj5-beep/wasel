@@ -31,8 +31,8 @@ import (
 )
 
 const (
-	appVersion     = "1.4.0"
-	appVersionCode = 10
+	appVersion     = "1.5.1"
+	appVersionCode = 12
 	defaultPort    = 47821 // phone-facing TLS port (in the QR code)
 	dashboardPort  = 47823 // loopback-only dashboard port
 	discoveryPort  = 47822
@@ -175,6 +175,7 @@ func main() {
 	dashMux.HandleFunc("/v1/quit", s.loopbackOnly(s.handleQuit))
 	dashMux.HandleFunc("/v1/phone/list", s.loopbackOnly(s.handlePhoneList))
 	dashMux.HandleFunc("/v1/phone/download", s.loopbackOnly(s.handlePhoneDownload))
+	dashMux.HandleFunc("/v1/phone/thumb", s.loopbackOnly(s.handlePhoneThumb))
 
 	phoneMux := http.NewServeMux()
 	phoneMux.HandleFunc("/v1/hello", s.tokenOnly(s.handleHello))
@@ -182,6 +183,7 @@ func main() {
 	phoneMux.HandleFunc("/v1/upload", s.tokenOnly(s.handleUpload))
 	phoneMux.HandleFunc("/v1/phone/poll", s.tokenOnly(s.handlePhonePoll))
 	phoneMux.HandleFunc("/v1/phone/result", s.tokenOnly(s.handlePhoneResult))
+	phoneMux.HandleFunc("/v1/phone/blob", s.tokenOnly(s.handlePhoneBlob))
 
 	go s.discoveryResponder()
 	go s.checkForUpdate() // non-blocking; dashboard shows the result
@@ -192,12 +194,12 @@ func main() {
 
 	errs := make(chan error, 2)
 	go func() {
-		dashServer := &http.Server{Handler: dashMux}
-		errs <- dashServer.Serve(dashLn)
+		dashServer := &http.Server{Handler: dashMux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10}
+		errs <- dashServer.Serve(tunedListener{dashLn})
 	}()
 	go func() {
-		phoneServer := &http.Server{Handler: phoneMux, TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){}}
-		errs <- phoneServer.Serve(tls.NewListener(phoneLn, s.tlsConfig()))
+		phoneServer := &http.Server{Handler: phoneMux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 64 << 10, TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){}}
+		errs <- phoneServer.Serve(tls.NewListener(tunedListener{phoneLn}, s.tlsConfig()))
 	}()
 	go func() {
 		if err := <-errs; err != nil {
@@ -234,6 +236,25 @@ func newToken() string {
 		panic(err)
 	}
 	return hex.EncodeToString(b)
+}
+
+// tunedListener applies LAN transfer socket tuning to every accepted
+// connection: TCP_NODELAY (no Nagle delay on the TLS stream) and large
+// send/receive buffers so a fast Wi-Fi link is never window-limited.
+type tunedListener struct{ net.Listener }
+
+func (l tunedListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+			_ = tc.SetReadBuffer(1 << 20)
+			_ = tc.SetWriteBuffer(1 << 20)
+			_ = tc.SetKeepAlive(true)
+			_ = tc.SetKeepAlivePeriod(30 * time.Second)
+		}
+	}
+	return c, err
 }
 
 func listenFirst(preferred int) (net.Listener, int, error) {
@@ -470,7 +491,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"tls": true, "encrypted": true, "fingerprint": s.fingerprint(),
 		"hosts": lanHosts(), "folder": s.folder,
 		"lastPhone": lastPhone, "lastSeen": lastSeen, "now": now,
-		"phoneConnected": lastSeen > 0 && now-lastSeen < 25,
+		"phoneConnected": lastSeen > 0 && now-lastSeen < 40,
 		"update":         s.updateSnapshot(),
 		"phoneBrowse":    s.browseSnapshot(),
 		"transfers":      transfers, "files": files,
@@ -638,25 +659,34 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	buf := make([]byte, 256*1024)
+	// 1 MiB streaming buffer, plain Read (never wait to fill), and
+	// progress state updated at most every 200ms so bookkeeping can
+	// never throttle the byte stream.
+	buf := make([]byte, 1<<20)
 	received := offset
 	var copyErr error
+	lastProgress := time.Now()
 	for received < total {
 		want := int64(len(buf))
 		if rem := total - received; rem < want {
 			want = rem
 		}
-		n, rerr := io.ReadFull(r.Body, buf[:want])
+		n, rerr := r.Body.Read(buf[:want])
 		if n > 0 {
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				copyErr = werr
 				break
 			}
 			received += int64(n)
-			s.progress(transferID, received)
+			if received == total || time.Since(lastProgress) >= 200*time.Millisecond {
+				s.progress(transferID, received)
+				lastProgress = time.Now()
+			}
 		}
 		if rerr != nil {
-			copyErr = rerr
+			if rerr != io.EOF || received < total {
+				copyErr = rerr
+			}
 			break
 		}
 	}

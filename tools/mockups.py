@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Faithful UI mockups of Wasel 1.4.0 (phone + Windows) using the app's real
+"""Faithful UI mockups of Wasel 1.5.0 (phone + Windows) using the app's real
 colors, texts and layout from android Ui.java/MainActivity.java and windows/ui.go."""
 import random
 from PIL import Image, ImageDraw, ImageFont

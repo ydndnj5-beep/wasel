@@ -30,8 +30,8 @@ echo "== resources =="
   --java "$WORK/gen" \
   --min-sdk-version 26 \
   --target-sdk-version 34 \
-  --version-code 10 \
-  --version-name 1.4.0 \
+  --version-code 12 \
+  --version-name 1.5.1 \
   "$WORK/res.zip"
 
 echo "== java =="

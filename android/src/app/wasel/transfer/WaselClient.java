@@ -3,6 +3,7 @@ package app.wasel.transfer;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -187,7 +188,22 @@ public final class WaselClient {
         }
     }
 
+    // Cached per fingerprint so TLS sessions are reused across
+    // connections (keep-alive + session resumption) instead of a fresh
+    // handshake setup for every request.
+    private static volatile String cachedFingerprint;
+    private static volatile SSLSocketFactory cachedFactory;
+
     private SSLSocketFactory pinnedFactory(String fingerprint) throws IOException {
+        SSLSocketFactory hit = cachedFactory;
+        if (hit != null && fingerprint.equals(cachedFingerprint)) return hit;
+        SSLSocketFactory made = makePinnedFactory(fingerprint);
+        cachedFingerprint = fingerprint;
+        cachedFactory = made;
+        return made;
+    }
+
+    private SSLSocketFactory makePinnedFactory(String fingerprint) throws IOException {
         try {
             TrustManager[] trustManagers = {new X509TrustManager() {
                 @Override
@@ -416,21 +432,29 @@ public final class WaselClient {
         long windowStart = System.nanoTime();
         long windowBytes = sent;
         long speed = 0;
-        try (InputStream in = streams.open(); OutputStream out = c.getOutputStream()) {
+        // 1 MiB buffered streaming; progress callbacks throttled to
+        // ~5/sec so UI work can never throttle the byte stream.
+        try (InputStream in = new BufferedInputStream(streams.open(), 1 << 20);
+             OutputStream out = c.getOutputStream()) {
             skipFully(in, offset);
-            byte[] buf = new byte[128 * 1024];
+            byte[] buf = new byte[1 << 20];
             int n;
+            long lastReport = 0;
             while ((n = in.read(buf)) != -1) {
                 out.write(buf, 0, n);
                 sent += n;
                 long now = System.nanoTime();
                 double elapsed = (now - windowStart) / 1e9;
                 if (elapsed >= 0.4) {
-                    speed = (long) ((sent - windowBytes) / elapsed);
+                    long inst = (long) ((sent - windowBytes) / elapsed);
+                    speed = speed == 0 ? inst : (speed * 3 + inst) / 4;
                     windowStart = now;
                     windowBytes = sent;
                 }
-                if (progress != null) progress.onProgress(sent, size, speed);
+                if (progress != null && (sent >= size || now - lastReport >= 200_000_000L)) {
+                    lastReport = now;
+                    progress.onProgress(sent, size, speed);
+                }
             }
             out.flush();
         } catch (IOException e) {
@@ -484,10 +508,64 @@ public final class WaselClient {
      * as everything else; no other device can queue commands.
      */
     public JSONObject pollCommand(Pairing p, boolean browseEnabled) throws Exception {
+        org.json.JSONArray cmds = pollCommands(p, browseEnabled);
+        return cmds != null && cmds.length() > 0 ? cmds.optJSONObject(0) : null;
+    }
+
+    /**
+     * Long-poll batch: the PC holds the request until commands exist
+     * (up to ~20s), then returns up to 24 at once so thumbnails and
+     * listings are delivered instantly and executed in parallel.
+     */
+    public org.json.JSONArray pollCommands(Pairing p, boolean browseEnabled)
+            throws Exception {
         JSONObject body = new JSONObject();
         body.put("browseEnabled", browseEnabled);
-        JSONObject reply = postJson(p, "/v1/phone/poll", body);
-        return reply.optJSONObject("command");
+        HttpURLConnection c = open(p, p.activeHost, "/v1/phone/poll", "POST");
+        c.setReadTimeout(30000); // long-poll window + margin
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        byte[] data = body.toString().getBytes(StandardCharsets.UTF_8);
+        c.setFixedLengthStreamingMode(data.length);
+        try (OutputStream out = c.getOutputStream()) {
+            out.write(data);
+        } catch (IOException e) {
+            if (isFingerprintMismatch(e)) throw new FingerprintMismatchException();
+            throw e;
+        }
+        int code = c.getResponseCode();
+        String text = readAll(code >= 200 && code < 300
+                ? c.getInputStream() : c.getErrorStream());
+        if (code != 200) throw new IOException("HTTP " + code + " " + text);
+        JSONObject reply = new JSONObject(text);
+        org.json.JSONArray cmds = reply.optJSONArray("commands");
+        if (cmds == null) {
+            cmds = new org.json.JSONArray();
+            JSONObject one = reply.optJSONObject("command");
+            if (one != null) cmds.put(one);
+        }
+        return cmds;
+    }
+
+    /** Posts thumbnail/preview JPEG bytes (or an error) for a thumb command. */
+    public void postBlob(Pairing p, String commandId, byte[] jpeg, String error)
+            throws Exception {
+        HttpURLConnection c = open(p, p.activeHost,
+                "/v1/phone/blob?id=" + URLEncoder.encode(commandId, "UTF-8"), "POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "image/jpeg");
+        if (error != null) c.setRequestProperty("X-Wasel-Error", error);
+        byte[] data = jpeg == null ? new byte[0] : jpeg;
+        c.setFixedLengthStreamingMode(data.length);
+        try (OutputStream out = c.getOutputStream()) {
+            out.write(data);
+        } catch (IOException e) {
+            if (isFingerprintMismatch(e)) throw new FingerprintMismatchException();
+            throw e;
+        }
+        int code = c.getResponseCode();
+        readAll(code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream());
+        if (code != 200) throw new IOException("blob HTTP " + code);
     }
 
     /** Posts a folder listing (or error) back for a list command. */

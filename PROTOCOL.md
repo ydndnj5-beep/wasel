@@ -92,20 +92,27 @@ Receiver behavior:
 - A `401` means the token was rotated on the PC; the phone shows a clear
   "scan the new QR" state instead of a generic disconnect.
 
-## Phone file browsing (v1.4.0)
+## Phone file browsing (v1.4.0, faster in v1.5.0)
 
 Consent-gated on the phone («السماح للكمبيوتر بتصفح ملفاتي», OFF by
-default, revocable instantly). The phone stays the client: the PC
-queues commands, the phone polls `POST /v1/phone/poll` (token +
-pinned TLS) reporting its consent state, answers list commands via
-`POST /v1/phone/result`, and streams chosen files through the normal
-resumable `POST /v1/upload`. Dashboard side (loopback only):
-`POST /v1/phone/list`, `POST /v1/phone/download`. Listings cover
-MediaStore photos/videos/audio/downloads/documents plus one optional
-SAF folder tree the user grants; entries carry opaque ids
-(`media:images:123`, `saf:<base64 docId>`), never filesystem paths,
-so traversal is impossible by construction. With consent OFF the
-phone refuses every command (`browse_disabled`).
+default, revocable instantly). The phone stays the client, running a
+foreground connection service («إبقاء الاتصال», dataSync type) so the
+session survives screen-off: the PC queues commands, the phone
+long-polls `POST /v1/phone/poll` (token + pinned TLS, up to 20 s hold,
+batches of up to 24 commands), answers list/search pages via
+`POST /v1/phone/result`, thumbnail/preview JPEGs via
+`POST /v1/phone/blob?id=…`, and streams chosen files through the
+normal resumable `POST /v1/upload`. Dashboard side (loopback only):
+`POST /v1/phone/list` (path + offset/limit pagination, or query for
+phone-side search across categories), `GET /v1/phone/thumb?id=&v=`,
+`POST /v1/phone/download`. Listings cover MediaStore
+photos/videos/audio/documents, a merged Downloads view (Downloads
+collection + Files by relative path + optional user-granted Download
+folder tree, since Android 13+ hides other apps' downloads), plus one
+optional SAF folder tree. Entries carry opaque ids
+(`media:images:123`, `saf:<base64 docId>`, `dl-file:<base64 docId>`),
+never filesystem paths, so traversal is impossible by construction.
+With consent OFF the phone refuses every command (`browse_disabled`).
 
 ## In-app updates (v1.1+)
 
@@ -122,8 +129,8 @@ discarded before each check.
 ```json
 {
   "app": "wasel",
-  "version": "1.4.0",
-  "versionCode": 10,
+  "version": "1.5.0",
+  "versionCode": 11,
   "notes": "What is new, shown in both apps",
   "publishedAt": "2026-12-26T18:00:00Z",
   "windows": {"url": "https://…/Wasel-Windows.exe", "sha256": "<hex>", "size": 6538752},

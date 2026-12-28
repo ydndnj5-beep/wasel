@@ -2,36 +2,58 @@ package app.wasel.transfer;
 
 import android.Manifest;
 import android.content.ContentResolver;
+import android.content.ContentUris;
 import android.content.Context;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.util.Base64;
+import android.util.Size;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Phone file browsing for the paired PC (v1.4.0), consent-gated by the
- * «السماح للكمبيوتر بتصفح ملفاتي» toggle in MainActivity — this class
- * is only called when that toggle is ON.
+ * Phone file browsing for the paired PC (v1.5.0), consent-gated by the
+ * «السماح للكمبيوتر بتصفح ملفاتي» toggle — only called when it is ON.
  *
  * Least-privilege access, no MANAGE_EXTERNAL_STORAGE:
- *  - MediaStore collections (photos / videos / audio / downloads /
- *    documents) behind the normal runtime media permissions.
- *  - One optional Storage Access Framework folder the user picks
- *    himself (persistable grant), browsable as a real folder tree.
+ *  - MediaStore collections behind the normal runtime media permissions.
+ *  - The Downloads folder: Android 13+ hides other apps' downloads from
+ *    MediaStore.Downloads/Files queries, which is why the category used
+ *    to open empty/refuse in v1.4. v1.5 merges every source the system
+ *    does expose (Downloads collection, Files by relative path, media
+ *    in Download/) and, for the rest, a one-time Storage Access
+ *    Framework grant of the Download folder the user picks himself.
+ *  - One optional SAF folder browsable as a real folder tree.
  *
- * The PC only ever sees opaque ids minted here (media:images:123,
- * saf:<base64 documentId>), never filesystem paths, so path traversal
- * is impossible by construction: an id that does not match the strict
- * shapes below is refused.
+ * Speed: single projected queries (no N+1), in-memory page cache with
+ * short TTL (refresh bypasses), pagination, phone-side search across
+ * categories, and disk-cached JPEG thumbnails/previews keyed by
+ * id+modified+size so repeat views are instant.
+ *
+ * The PC only ever sees opaque ids minted here, never filesystem
+ * paths, so path traversal is impossible by construction.
  */
 public final class PhoneFiles {
 
@@ -41,7 +63,17 @@ public final class PhoneFiles {
         public long size;
     }
 
-    private static final int MAX_ENTRIES = 500;
+    private static final class Entry {
+        String id, name, kind;
+        boolean isDir;
+        long size, at;
+        boolean thumb;
+    }
+
+    private static final int MAX_SCAN = 20000;
+    private static final long CACHE_TTL_MS = 20000;
+    private static final ConcurrentHashMap<String, Object[]> LIST_CACHE =
+            new ConcurrentHashMap<>(); // key -> {expiresAt, List<Entry>, hint}
 
     private PhoneFiles() {
     }
@@ -69,127 +101,298 @@ public final class PhoneFiles {
     // ---------------------------------------------------------------- listing
 
     /**
-     * Lists one folder id. Returns {ok,path,entries[]} or throws with a
-     * machine-readable message (browse_disabled is handled by caller,
-     * permission_needed here).
+     * One page of a folder. offset/limit paginate; refresh bypasses the
+     * short-lived cache. Returns {ok,path,entries,total,offset,hint}.
      */
-    public static JSONObject list(Context ctx, String path, String safTreeUri) throws Exception {
+    public static JSONObject list(Context ctx, String path, String safTreeUri,
+                                  String downloadsTreeUri, int offset, int limit,
+                                  boolean refresh) throws Exception {
         if (path == null || path.isEmpty()) path = "root";
-        JSONArray entries = new JSONArray();
-        if ("root".equals(path)) {
-            entries.put(dir("media:images", "الصور"));
-            entries.put(dir("media:video", "الفيديو"));
-            entries.put(dir("media:audio", "الصوت"));
-            entries.put(dir("media:downloads", "التنزيلات"));
-            entries.put(dir("media:docs", "المستندات"));
-            if (safTreeUri != null && !safTreeUri.isEmpty()) {
-                String rootDoc = DocumentsContract.getTreeDocumentId(Uri.parse(safTreeUri));
-                entries.put(dir("saf:" + b64(rootDoc), "المجلد اللي اخترته"));
-            }
-        } else if (path.startsWith("media:")) {
-            if (!hasMediaPermission(ctx)) throw new Exception("permission_needed");
-            listMedia(ctx, path.substring("media:".length()), entries);
-        } else if (path.startsWith("saf:")) {
-            if (safTreeUri == null || safTreeUri.isEmpty()) throw new Exception("permission_needed");
-            listSaf(ctx, Uri.parse(safTreeUri), unb64(path.substring(4)), entries);
+        String key = path + "|" + safTreeUri + "|" + downloadsTreeUri;
+        List<Entry> all;
+        String hint = null;
+        Object[] cached = refresh ? null : LIST_CACHE.get(key);
+        if (cached != null && (Long) cached[0] > System.currentTimeMillis()) {
+            @SuppressWarnings("unchecked")
+            List<Entry> c = (List<Entry>) cached[1];
+            all = c;
+            hint = (String) cached[2];
         } else {
-            throw new Exception("bad_path");
+            all = new ArrayList<>();
+            if ("root".equals(path)) {
+                all.add(dir("media:images", "الصور"));
+                all.add(dir("media:video", "الفيديو"));
+                all.add(dir("media:audio", "الصوت"));
+                all.add(dir("media:downloads", "التنزيلات"));
+                all.add(dir("media:docs", "المستندات"));
+                if (safTreeUri != null && !safTreeUri.isEmpty()) {
+                    String rootDoc = DocumentsContract.getTreeDocumentId(Uri.parse(safTreeUri));
+                    all.add(dir("saf:" + b64(rootDoc), "المجلد اللي اخترته"));
+                }
+            } else if (path.startsWith("media:")) {
+                String kind = path.substring("media:".length());
+                if ("downloads".equals(kind)) {
+                    hint = listDownloads(ctx, downloadsTreeUri, all);
+                } else {
+                    if (!hasMediaPermission(ctx)) throw new Exception("permission_needed");
+                    listMedia(ctx, kind, null, all);
+                }
+            } else if (path.startsWith("saf:")) {
+                if (safTreeUri == null || safTreeUri.isEmpty())
+                    throw new Exception("permission_needed");
+                listSaf(ctx, Uri.parse(safTreeUri), unb64(path.substring(4)), all);
+            } else if (path.startsWith("dl:")) {
+                if (downloadsTreeUri == null || downloadsTreeUri.isEmpty())
+                    throw new Exception("downloads_folder");
+                listSaf(ctx, Uri.parse(downloadsTreeUri), unb64(path.substring(3)), all,
+                        "dl:", "dl-file:");
+            } else {
+                throw new Exception("bad_path");
+            }
+            sortEntries(all);
+            LIST_CACHE.put(key, new Object[]{
+                    System.currentTimeMillis() + CACHE_TTL_MS, all, hint});
+            if (LIST_CACHE.size() > 32) LIST_CACHE.clear();
+        }
+        return page(path, all, offset, limit, hint);
+    }
+
+    /** Phone-side search across every category (name contains, folded). */
+    public static JSONObject search(Context ctx, String query, String safTreeUri,
+                                    String downloadsTreeUri, int offset, int limit)
+            throws Exception {
+        if (!hasMediaPermission(ctx) && (safTreeUri == null || safTreeUri.isEmpty())
+                && (downloadsTreeUri == null || downloadsTreeUri.isEmpty())) {
+            throw new Exception("permission_needed");
+        }
+        String q = query == null ? "" : query.trim();
+        List<Entry> all = new ArrayList<>();
+        if (hasMediaPermission(ctx)) {
+            for (String kind : new String[]{"images", "video", "audio", "docs"}) {
+                try {
+                    listMedia(ctx, kind, q, all);
+                } catch (Exception ignored) {
+                }
+            }
+            try {
+                listDownloads(ctx, downloadsTreeUri, all, q);
+            } catch (Exception ignored) {
+            }
+        }
+        // De-duplicate the same file seen via two collections.
+        Set<String> seen = new HashSet<>();
+        List<Entry> dedup = new ArrayList<>();
+        for (Entry e : all) {
+            String k = e.name.toLowerCase(Locale.US) + "|" + e.size + "|" + e.at;
+            if (seen.add(k)) dedup.add(e);
+        }
+        sortEntries(dedup);
+        return page("search", dedup, offset, limit, null);
+    }
+
+    private static JSONObject page(String path, List<Entry> all, int offset,
+                                   int limit, String hint) throws Exception {
+        if (limit <= 0 || limit > 300) limit = 120;
+        if (offset < 0) offset = 0;
+        JSONArray entries = new JSONArray();
+        for (int i = offset; i < Math.min(all.size(), offset + limit); i++) {
+            Entry e = all.get(i);
+            JSONObject o = new JSONObject();
+            o.put("id", e.id);
+            o.put("name", e.name);
+            o.put("isDir", e.isDir);
+            o.put("size", e.size);
+            o.put("at", e.at);
+            o.put("kind", e.kind);
+            if (e.thumb) o.put("thumb", true);
+            entries.put(o);
         }
         JSONObject out = new JSONObject();
         out.put("ok", true);
         out.put("path", path);
         out.put("entries", entries);
+        out.put("total", all.size());
+        out.put("offset", offset);
+        if (hint != null) out.put("hint", hint);
         return out;
     }
 
-    private static JSONObject dir(String id, String name) throws Exception {
-        JSONObject e = new JSONObject();
-        e.put("id", id);
-        e.put("name", name);
-        e.put("isDir", true);
-        e.put("size", 0);
-        e.put("at", 0);
-        e.put("kind", "folder");
+    private static void sortEntries(List<Entry> all) {
+        all.sort(Comparator
+                .comparing((Entry e) -> !e.isDir)
+                .thenComparing(Comparator.comparingLong((Entry e) -> e.at).reversed())
+                .thenComparing(e -> e.name.toLowerCase(Locale.US)));
+    }
+
+    private static Entry dir(String id, String name) {
+        Entry e = new Entry();
+        e.id = id;
+        e.name = name == null || name.isEmpty() ? "مجلد" : name;
+        e.isDir = true;
+        e.kind = "folder";
         return e;
     }
 
-    private static JSONObject file(String id, String name, long size, long atSec, String kind)
-            throws Exception {
-        JSONObject e = new JSONObject();
-        e.put("id", id);
-        e.put("name", name == null || name.isEmpty() ? "ملف" : name);
-        e.put("isDir", false);
-        e.put("size", Math.max(0, size));
-        e.put("at", Math.max(0, atSec));
-        e.put("kind", kind);
+    private static Entry file(String id, String name, long size, long atSec, String kind) {
+        Entry e = new Entry();
+        e.id = id;
+        e.name = name == null || name.isEmpty() ? "ملف" : name;
+        e.size = Math.max(0, size);
+        e.at = Math.max(0, atSec);
+        e.kind = kind;
+        e.thumb = "image".equals(kind) || "video".equals(kind);
         return e;
     }
 
-    private static void listMedia(Context ctx, String kind, JSONArray entries) throws Exception {
-        Uri collection;
-        String selection = null;
-        String[] args = null;
+    private static Uri collectionFor(String kind) throws Exception {
         switch (kind) {
             case "images":
-                collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-                break;
+                return MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
             case "video":
-                collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
-                break;
+                return MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
             case "audio":
-                collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
-                break;
+                return MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
             case "downloads":
-                if (Build.VERSION.SDK_INT >= 29) {
-                    collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
-                } else {
-                    collection = MediaStore.Files.getContentUri("external");
-                    selection = MediaStore.MediaColumns.DATA + " LIKE ?";
-                    args = new String[]{"%/Download/%"};
-                }
-                break;
+                return Build.VERSION.SDK_INT >= 29
+                        ? MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                        : MediaStore.Files.getContentUri("external");
             case "docs":
-                collection = MediaStore.Files.getContentUri("external");
-                selection = MediaStore.MediaColumns.MIME_TYPE + " IN (?,?,?,?,?,?,?,?)";
-                args = new String[]{
-                        "application/pdf", "text/plain",
-                        "application/msword",
-                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                        "application/vnd.ms-excel",
-                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        "application/zip", "application/vnd.android.package-archive",
-                };
-                break;
+                return MediaStore.Files.getContentUri("external");
             default:
                 throw new Exception("bad_path");
         }
+    }
+
+    private static void listMedia(Context ctx, String kind, String query,
+                                  List<Entry> out) throws Exception {
+        String selection = null;
+        List<String> args = new ArrayList<>();
+        if ("docs".equals(kind)) {
+            selection = MediaStore.MediaColumns.MIME_TYPE + " IN (?,?,?,?,?,?,?,?)";
+            args.addAll(java.util.Arrays.asList(
+                    "application/pdf", "text/plain",
+                    "application/msword",
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "application/vnd.ms-excel",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    "application/zip", "application/vnd.android.package-archive"));
+        }
+        if (query != null && !query.isEmpty()) {
+            selection = (selection == null ? "" : selection + " AND ")
+                    + MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?";
+            args.add("%" + query + "%");
+        }
+        queryCollection(ctx, collectionFor(kind), kind, selection,
+                args.isEmpty() ? null : args.toArray(new String[0]), out);
+    }
+
+    private static void queryCollection(Context ctx, Uri collection, String kind,
+                                        String selection, String[] args,
+                                        List<Entry> out) throws Exception {
         String[] projection = {
                 MediaStore.MediaColumns._ID,
                 MediaStore.MediaColumns.DISPLAY_NAME,
                 MediaStore.MediaColumns.SIZE,
                 MediaStore.MediaColumns.DATE_MODIFIED,
         };
-        ContentResolver cr = ctx.getContentResolver();
-        try (Cursor c = cr.query(collection, projection, selection, args,
-                MediaStore.MediaColumns.DATE_MODIFIED + " DESC")) {
+        try (Cursor c = ctx.getContentResolver().query(collection, projection,
+                selection, args, MediaStore.MediaColumns.DATE_MODIFIED + " DESC")) {
             if (c == null) return;
             int idI = c.getColumnIndexOrThrow(projection[0]);
             int nameI = c.getColumnIndexOrThrow(projection[1]);
             int sizeI = c.getColumnIndexOrThrow(projection[2]);
             int dateI = c.getColumnIndexOrThrow(projection[3]);
-            while (c.moveToNext() && entries.length() < MAX_ENTRIES) {
-                long id = c.getLong(idI);
-                entries.put(file("media:" + kind + ":" + id,
-                        c.getString(nameI), c.getLong(sizeI), c.getLong(dateI),
-                        kindFor(kind, c.getString(nameI))));
+            while (c.moveToNext() && out.size() < MAX_SCAN) {
+                String name = c.getString(nameI);
+                out.add(file("media:" + kind + ":" + c.getLong(idI), name,
+                        c.getLong(sizeI), c.getLong(dateI), kindFor(kind, name)));
             }
         } catch (SecurityException se) {
             throw new Exception("permission_needed");
         }
     }
 
-    private static void listSaf(Context ctx, Uri treeUri, String docId, JSONArray entries)
-            throws Exception {
+    /**
+     * Downloads, fixed: merge every source Android exposes, de-dupe, and
+     * only ask for the one-time Download-folder grant when the system
+     * hides everything (the v1.4 failure). Returns a hint when the
+     * folder grant would reveal more.
+     */
+    private static String listDownloads(Context ctx, String downloadsTreeUri,
+                                        List<Entry> out) throws Exception {
+        return listDownloads(ctx, downloadsTreeUri, out, null);
+    }
+
+    private static String listDownloads(Context ctx, String downloadsTreeUri,
+                                        List<Entry> out, String query) throws Exception {
+        List<Entry> found = new ArrayList<>();
+        String nameSel = query == null || query.isEmpty() ? null
+                : MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?";
+        String[] nameArgs = nameSel == null ? null : new String[]{"%" + query + "%"};
+
+        // 1) Downloads collection (own + some shared files).
+        try {
+            queryCollection(ctx, collectionFor("downloads"), "downloads",
+                    nameSel, nameArgs, found);
+        } catch (Exception ignored) {
+        }
+        // 2) Files collection filtered to the Download folder.
+        try {
+            String sel;
+            List<String> args = new ArrayList<>();
+            if (Build.VERSION.SDK_INT >= 29) {
+                sel = MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?";
+                args.add("Download/%");
+            } else {
+                sel = MediaStore.MediaColumns.DATA + " LIKE ?";
+                args.add("%/Download/%");
+            }
+            if (nameSel != null) {
+                sel += " AND " + nameSel;
+                args.add(nameArgs[0]);
+            }
+            queryCollection(ctx, MediaStore.Files.getContentUri("external"),
+                    "downloads", sel, args.toArray(new String[0]), found);
+        } catch (Exception ignored) {
+        }
+        // 3) The user-granted Download folder tree (sees everything).
+        boolean hasTree = downloadsTreeUri != null && !downloadsTreeUri.isEmpty();
+        if (hasTree) {
+            try {
+                String rootDoc = DocumentsContract.getTreeDocumentId(
+                        Uri.parse(downloadsTreeUri));
+                List<Entry> tree = new ArrayList<>();
+                listSaf(ctx, Uri.parse(downloadsTreeUri), rootDoc, tree,
+                        "dl:", "dl-file:");
+                for (Entry e : tree) {
+                    if (query == null || query.isEmpty()
+                            || e.name.toLowerCase(Locale.US)
+                                    .contains(query.toLowerCase(Locale.US))) {
+                        found.add(e);
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        Set<String> seen = new HashSet<>();
+        for (Entry e : found) {
+            String k = e.name.toLowerCase(Locale.US) + "|" + e.size;
+            if (seen.add(k)) out.add(e);
+        }
+        if (!hasTree && out.isEmpty() && (query == null || query.isEmpty())) {
+            throw new Exception("downloads_folder");
+        }
+        return hasTree ? null : "downloads_hint";
+    }
+
+    private static void listSaf(Context ctx, Uri treeUri, String docId,
+                                List<Entry> out) throws Exception {
+        listSaf(ctx, treeUri, docId, out, "saf:", "saf-file:");
+    }
+
+    private static void listSaf(Context ctx, Uri treeUri, String docId,
+                                List<Entry> out, String dirPrefix,
+                                String filePrefix) throws Exception {
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId);
         String[] projection = {
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -198,20 +401,20 @@ public final class PhoneFiles {
                 DocumentsContract.Document.COLUMN_SIZE,
                 DocumentsContract.Document.COLUMN_LAST_MODIFIED,
         };
-        ContentResolver cr = ctx.getContentResolver();
-        try (Cursor c = cr.query(children, projection, null, null, null)) {
+        try (Cursor c = ctx.getContentResolver().query(children, projection,
+                null, null, null)) {
             if (c == null) return;
-            while (c.moveToNext() && entries.length() < MAX_ENTRIES) {
+            while (c.moveToNext() && out.size() < MAX_SCAN) {
                 String childId = c.getString(0);
                 String name = c.getString(1);
                 String mime = c.getString(2);
                 long size = c.isNull(3) ? 0 : c.getLong(3);
                 long atMs = c.isNull(4) ? 0 : c.getLong(4);
                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    entries.put(dir("saf:" + b64(childId), name));
+                    out.add(dir(dirPrefix + b64(childId), name));
                 } else {
-                    entries.put(file("saf-file:" + b64(childId), name, size, atMs / 1000,
-                            kindForMime(mime, name)));
+                    out.add(file(filePrefix + b64(childId), name, size,
+                            atMs / 1000, kindForMime(mime, name)));
                 }
             }
         } catch (SecurityException se) {
@@ -222,7 +425,8 @@ public final class PhoneFiles {
     // ---------------------------------------------------------------- opening
 
     /** Resolves an opaque file id minted by list() to a content Uri. */
-    public static Opened open(Context ctx, String fileId, String safTreeUri) throws Exception {
+    public static Opened open(Context ctx, String fileId, String safTreeUri,
+                              String downloadsTreeUri) throws Exception {
         if (fileId == null) throw new Exception("bad_id");
         Opened o = new Opened();
         if (fileId.startsWith("media:")) {
@@ -234,37 +438,17 @@ public final class PhoneFiles {
             } catch (NumberFormatException e) {
                 throw new Exception("bad_id");
             }
-            Uri collection;
-            switch (parts[1]) {
-                case "images":
-                    collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-                    break;
-                case "video":
-                    collection = MediaStore.Video.Media.EXTERNAL_CONTENT_URI;
-                    break;
-                case "audio":
-                    collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI;
-                    break;
-                case "downloads":
-                    collection = Build.VERSION.SDK_INT >= 29
-                            ? MediaStore.Downloads.EXTERNAL_CONTENT_URI
-                            : MediaStore.Files.getContentUri("external");
-                    break;
-                case "docs":
-                    collection = MediaStore.Files.getContentUri("external");
-                    break;
-                default:
-                    throw new Exception("bad_id");
-            }
-            o.uri = Uri.withAppendedPath(collection, String.valueOf(id));
-        } else if (fileId.startsWith("saf-file:")) {
-            if (safTreeUri == null || safTreeUri.isEmpty()) throw new Exception("permission_needed");
-            o.uri = DocumentsContract.buildDocumentUriUsingTree(
-                    Uri.parse(safTreeUri), unb64(fileId.substring("saf-file:".length())));
+            o.uri = ContentUris.withAppendedId(collectionFor(parts[1]), id);
+        } else if (fileId.startsWith("saf-file:") || fileId.startsWith("dl-file:")) {
+            boolean dl = fileId.startsWith("dl-file:");
+            String tree = dl ? downloadsTreeUri : safTreeUri;
+            if (tree == null || tree.isEmpty()) throw new Exception("permission_needed");
+            o.uri = DocumentsContract.buildDocumentUriUsingTree(Uri.parse(tree),
+                    unb64(fileId.substring(dl ? "dl-file:".length()
+                            : "saf-file:".length())));
         } else {
             throw new Exception("bad_id");
         }
-        // Name + size from the provider (never trust the PC's copy).
         ContentResolver cr = ctx.getContentResolver();
         try (Cursor c = cr.query(o.uri,
                 new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE},
@@ -278,13 +462,107 @@ public final class PhoneFiles {
         }
         if (o.name == null || o.name.isEmpty()) o.name = "ملف";
         if (o.size < 0) {
-            // Provider did not report a size: materialize length via fd.
             try (android.os.ParcelFileDescriptor fd = cr.openFileDescriptor(o.uri, "r")) {
                 o.size = fd != null ? fd.getStatSize() : -1;
             }
         }
         if (o.size < 0) throw new Exception("size_unknown");
         return o;
+    }
+
+    // ------------------------------------------------------------- thumbnails
+
+    /**
+     * JPEG thumbnail (320px) or preview (1280px) for an image/video,
+     * disk-cached by id+variant. Uses ContentResolver.loadThumbnail
+     * (system thumbnail cache) with a sampled-decode fallback for SAF.
+     */
+    public static byte[] thumbnail(Context ctx, String fileId, String safTreeUri,
+                                   String downloadsTreeUri, boolean preview)
+            throws Exception {
+        Opened o = open(ctx, fileId, safTreeUri, downloadsTreeUri);
+        String kind = kindForMime(ctx.getContentResolver().getType(o.uri), o.name);
+        if (!"image".equals(kind) && !"video".equals(kind)) {
+            throw new Exception("no_thumb");
+        }
+        int target = preview ? 1280 : 320;
+        File cacheDir = new File(ctx.getCacheDir(), "thumbs");
+        //noinspection ResultOfMethodCallIgnored
+        cacheDir.mkdirs();
+        String key = sha1(fileId + "|" + o.size + "|" + target);
+        File cached = new File(cacheDir, key + ".jpg");
+        if (cached.isFile() && cached.length() > 0) {
+            try (InputStream in = new java.io.FileInputStream(cached)) {
+                return readAll(in);
+            }
+        }
+        Bitmap bmp = null;
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                bmp = ctx.getContentResolver().loadThumbnail(
+                        o.uri, new Size(target, target), null);
+            } catch (Exception ignored) {
+            }
+        }
+        if (bmp == null && "image".equals(kind)) {
+            bmp = decodeSampled(ctx, o.uri, target);
+        }
+        if (bmp == null) throw new Exception("no_thumb");
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        bmp.compress(Bitmap.CompressFormat.JPEG, preview ? 82 : 72, bos);
+        bmp.recycle();
+        byte[] jpeg = bos.toByteArray();
+        try (FileOutputStream fos = new FileOutputStream(cached)) {
+            fos.write(jpeg);
+        } catch (Exception ignored) {
+        }
+        trimThumbCache(cacheDir);
+        return jpeg;
+    }
+
+    private static Bitmap decodeSampled(Context ctx, Uri uri, int target)
+            throws Exception {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+            BitmapFactory.decodeStream(in, null, bounds);
+        }
+        int sample = 1;
+        while (Math.max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= target) {
+            sample *= 2;
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        try (InputStream in = ctx.getContentResolver().openInputStream(uri)) {
+            return BitmapFactory.decodeStream(in, null, opts);
+        }
+    }
+
+    private static void trimThumbCache(File dir) {
+        File[] files = dir.listFiles();
+        if (files == null || files.length <= 800) return;
+        java.util.Arrays.sort(files,
+                Comparator.comparingLong(File::lastModified));
+        for (int i = 0; i < files.length - 600; i++) {
+            //noinspection ResultOfMethodCallIgnored
+            files[i].delete();
+        }
+    }
+
+    private static byte[] readAll(InputStream in) throws Exception {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[64 * 1024];
+        int n;
+        while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
+        return bos.toByteArray();
+    }
+
+    private static String sha1(String s) throws Exception {
+        byte[] d = MessageDigest.getInstance("SHA-1")
+                .digest(s.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : d) sb.append(String.format(Locale.US, "%02x", b));
+        return sb.toString();
     }
 
     // ---------------------------------------------------------------- helpers
@@ -309,14 +587,16 @@ public final class PhoneFiles {
             if (mime.startsWith("image/")) return "image";
             if (mime.startsWith("video/")) return "video";
             if (mime.startsWith("audio/")) return "audio";
-            if (mime.startsWith("text/") || mime.contains("pdf") || mime.contains("document")
-                    || mime.contains("sheet") || mime.contains("presentation")) return "doc";
+            if (mime.startsWith("text/") || mime.contains("pdf")
+                    || mime.contains("document") || mime.contains("sheet")
+                    || mime.contains("presentation")) return "doc";
         }
-        String n = name == null ? "" : name.toLowerCase(java.util.Locale.US);
-        if (n.matches(".*\\.(jpg|jpeg|png|gif|webp|heic)$")) return "image";
-        if (n.matches(".*\\.(mp4|mkv|mov|webm|avi)$")) return "video";
-        if (n.matches(".*\\.(mp3|wav|ogg|m4a|flac)$")) return "audio";
-        if (n.matches(".*\\.(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|zip|rar)$")) return "doc";
+        String n = name == null ? "" : name.toLowerCase(Locale.US);
+        if (n.matches(".*\\.(jpg|jpeg|png|gif|webp|heic|bmp)$")) return "image";
+        if (n.matches(".*\\.(mp4|mkv|mov|webm|avi|3gp)$")) return "video";
+        if (n.matches(".*\\.(mp3|wav|ogg|m4a|flac|aac)$")) return "audio";
+        if (n.matches(".*\\.(pdf|doc|docx|xls|xlsx|ppt|pptx|txt|zip|rar|apk)$"))
+            return "doc";
         return "file";
     }
 
