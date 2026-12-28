@@ -31,8 +31,8 @@ import (
 )
 
 const (
-	appVersion     = "1.6.0"
-	appVersionCode = 14
+	appVersion     = "1.6.1"
+	appVersionCode = 15
 	defaultPort    = 47821 // phone-facing TLS port (in the QR code)
 	dashboardPort  = 47823 // loopback-only dashboard port
 	discoveryPort  = 47822
@@ -86,6 +86,15 @@ type wifiInfo struct {
 	At       int64 `json:"at"`
 }
 
+// linkInfo is what the phone reports about its current link: USB
+// cable tethering active or not, and whether mobile data is on
+// (warning state — the PC must never draw on the phone plan).
+type linkInfo struct {
+	Cable        bool  `json:"cable"`
+	MobileDataOn bool  `json:"mobileDataOn"`
+	At           int64 `json:"at"`
+}
+
 type server struct {
 	mu        sync.Mutex
 	token     string
@@ -104,8 +113,12 @@ type server struct {
 	quitOnce  sync.Once
 	quitCh    chan struct{}
 	// v1.6.0: speed diagnostic, folder groups, Explorer WebDAV.
-	wifi        wifiInfo
-	lastSpeed   int64
+	wifi      wifiInfo
+	lastSpeed int64
+	// v1.6.1: USB cable mode.
+	phoneLink   string // "cable" | "wifi" | "" — from the phone's source IP
+	phoneAddr   string
+	link        linkInfo
 	groupRoots  map[string]string
 	davToken    string
 	davPort     int
@@ -357,10 +370,36 @@ func listenLoopbackFirst(preferred int) (net.Listener, int, error) {
 	return ln, ln.Addr().(*net.TCPAddr).Port, nil
 }
 
-// lanHosts returns the PC's private IPv4 addresses, most useful first
-// (192.168.43.x hotspot subnet and 192.168.x.x before 10.x / 172.16.x).
-func lanHosts() []string {
-	var hosts []string
+// --- USB cable (tethering) link detection (v1.6.1) -------------------
+// Android USB tethering gives the PC a RNDIS/NCM adapter, typically on
+// 192.168.42.0/24 with the phone as gateway (.129). The cable path is
+// the fastest link the user has (his router is 2.4GHz-only), so it is
+// advertised first in QR/discovery and preferred by the phone.
+
+func isCableSubnetIP(ip net.IP) bool {
+	ip = ip.To4()
+	return ip != nil && ip[0] == 192 && ip[1] == 168 && ip[2] == 42
+}
+
+func isCableIfaceName(name string) bool {
+	n := strings.ToLower(name)
+	for _, k := range []string{"rndis", "remote ndis", "usb", "ncm", "tether"} {
+		if strings.Contains(n, k) {
+			return true
+		}
+	}
+	return false
+}
+
+type lanAddr struct {
+	ip    string
+	cable bool
+}
+
+// lanAddrs lists the PC's private IPv4 addresses, cable (USB
+// tethering) addresses first, then hotspot subnet, then the rest.
+func lanAddrs() []lanAddr {
+	var out []lanAddr
 	ifaces, _ := net.Interfaces()
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
@@ -376,16 +415,67 @@ func lanHosts() []string {
 			if ip == nil || !isPrivateLanIP(ip) {
 				continue
 			}
-			hosts = append(hosts, ip.String())
+			out = append(out, lanAddr{ip.String(),
+				isCableSubnetIP(ip) || isCableIfaceName(iface.Name)})
 		}
 	}
-	sort.SliceStable(hosts, func(i, j int) bool {
-		return hostScore(hosts[i]) < hostScore(hosts[j])
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].cable != out[j].cable {
+			return out[i].cable
+		}
+		return hostScore(out[i].ip) < hostScore(out[j].ip)
 	})
-	if len(hosts) == 0 {
-		hosts = []string{"127.0.0.1"}
+	if len(out) == 0 {
+		out = []lanAddr{{"127.0.0.1", false}}
+	}
+	return out
+}
+
+// lanHosts returns the PC's private IPv4 addresses, cable first.
+func lanHosts() []string {
+	var hosts []string
+	for _, a := range lanAddrs() {
+		hosts = append(hosts, a.ip)
 	}
 	return hosts
+}
+
+// cableHosts returns only the USB-tethering addresses (may be empty).
+func cableHosts() []string {
+	hosts := []string{}
+	for _, a := range lanAddrs() {
+		if a.cable {
+			hosts = append(hosts, a.ip)
+		}
+	}
+	return hosts
+}
+
+// classifyPhoneLink decides whether the phone reached us over the USB
+// cable: its source IP is on the tethering subnet, or shares a /24
+// with one of our cable-interface addresses.
+func classifyPhoneLink(remoteIP string) string {
+	ip := net.ParseIP(remoteIP)
+	if ip == nil {
+		return ""
+	}
+	if isCableSubnetIP(ip) {
+		return "cable"
+	}
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return "wifi"
+	}
+	for _, a := range lanAddrs() {
+		if !a.cable {
+			continue
+		}
+		ours := net.ParseIP(a.ip).To4()
+		if ours != nil && ours[0] == ip4[0] && ours[1] == ip4[1] && ours[2] == ip4[2] {
+			return "cable"
+		}
+	}
+	return "wifi"
 }
 
 // isPrivateLanIP is the hard local-only guard on the PC side: QR codes
@@ -423,6 +513,8 @@ func filterPrivateLanHosts(candidates []string) []string {
 
 func hostScore(ip string) int {
 	switch {
+	case strings.HasPrefix(ip, "192.168.42."):
+		return -1 // USB cable tethering subnet — fastest path
 	case strings.HasPrefix(ip, "192.168.43."):
 		return 0 // phone hotspot gateway subnet
 	case strings.HasPrefix(ip, "192.168."):
@@ -439,7 +531,8 @@ func (s *server) pairingPayload() map[string]any {
 	defer s.mu.Unlock()
 	return map[string]any{
 		"v": 2, "app": "wasel", "name": s.pcName, "port": s.port,
-		"hosts": lanHosts(), "token": s.token, "issuedAt": time.Now().Unix(),
+		"hosts": lanHosts(), "cableHosts": cableHosts(),
+		"token": s.token, "issuedAt": time.Now().Unix(),
 		"tls": true, "fp": s.identity.fingerprint,
 	}
 }
@@ -522,6 +615,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	lastPhone, lastSeen := s.lastPhone, s.lastSeen
 	wifi, lastSpeed := s.wifi, s.lastSpeed
+	phoneLink, link := s.phoneLink, s.link
 	s.mu.Unlock()
 
 	var files []receivedFile
@@ -553,8 +647,15 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"update":         s.updateSnapshot(),
 		"phoneBrowse":    s.browseSnapshot(),
 		"transfers":      transfers, "files": files,
-		"wifi":     wifi,
-		"speed":    speedDiag(wifi, lastSpeed),
+		"wifi":  wifi,
+		"speed": speedDiag(wifi, lastSpeed, phoneLink),
+		"cable": map[string]any{
+			"present":      len(cableHosts()) > 0,
+			"hosts":        cableHosts(),
+			"phoneLink":    phoneLink,
+			"phoneCable":   link.Cable,
+			"mobileDataOn": link.MobileDataOn,
+		},
 		"explorer": s.explorerInfo(),
 	})
 }
@@ -624,11 +725,17 @@ func (s *server) requestQuit() {
 
 func (s *server) touchPhone(r *http.Request) {
 	name, _ := url.QueryUnescape(r.Header.Get("X-Device-Name"))
+	remoteIP, _, _ := net.SplitHostPort(r.RemoteAddr)
+	link := classifyPhoneLink(remoteIP)
 	s.mu.Lock()
 	if name != "" {
 		s.lastPhone = name
 	}
 	s.lastSeen = time.Now().Unix()
+	if link != "" {
+		s.phoneLink = link
+		s.phoneAddr = remoteIP
+	}
 	s.mu.Unlock()
 }
 
@@ -638,6 +745,7 @@ func (s *server) handleHello(w http.ResponseWriter, r *http.Request) {
 		"ok": true, "app": "wasel", "name": s.pcName, "version": appVersion,
 		"versionCode": appVersionCode, "serverTime": time.Now().Unix(),
 		"tls": true, "encrypted": true, "fingerprint": s.fingerprint(),
+		"hosts": lanHosts(), "cableHosts": cableHosts(),
 	})
 }
 
@@ -1327,16 +1435,24 @@ func (s *server) activeTransferLocked() bool {
 // plain Arabic guidance. Honest ceiling: software can use the whole
 // link (parallel streams), but the link itself is physics — band,
 // distance and the router decide the maximum.
-func speedDiag(w wifiInfo, lastSpeed int64) map[string]any {
+func speedDiag(w wifiInfo, lastSpeed int64, phoneLink string) map[string]any {
 	band := "غير معروف"
-	advice := "لأسرع نقل: خلي الجهازين على واي فاي 5GHz وقريبين من الراوتر."
+	advice := "لأسرع نقل: وصّل التلفون بالكمبيوتر بكابل USB من خانة «النقل بالكابل»، أو خلي الجهازين على واي فاي 5GHz وقريبين من الراوتر."
 	switch {
+	case phoneLink == "cable":
+		band = "كابل USB ⚡"
+		advice = "أنت متصل بالكابل، دي أسرع حاجة ممكنة. خلي بيانات الهاتف مقفولة عشان الكمبيوتر ما يسحبش من باقتك في أي حاجة تانية."
+		return map[string]any{
+			"band": band, "freqMHz": w.FreqMHz, "linkMbps": w.LinkMbps,
+			"rssi": w.RSSI, "lastSpeedBps": lastSpeed, "advice": advice,
+			"link": "cable",
+		}
 	case w.FreqMHz >= 4900:
 		band = "5GHz"
 		advice = "أنت على 5GHz، دي أسرع حاجة. لو السرعة لسه قليلة قرّب من الراوتر وابعد عن الحيطان."
 	case w.FreqMHz >= 2400 && w.FreqMHz < 3000:
 		band = "2.4GHz"
-		advice = "التلفون متصل على 2.4GHz، ودي سرعتها القصوى قليلة (غالبًا 3–6 ميجا/ثانية). وصّل التلفون على شبكة 5GHz بتاعة الراوتر وهتلاحظ فرق كبير."
+		advice = "التلفون متصل على 2.4GHz، ودي سرعتها القصوى قليلة (غالبًا 3–6 ميجا/ثانية). أسرع حل: خانة «النقل بالكابل» تحت — وصّل كابل USB وهتلاحظ فرق كبير، أو وصّل التلفون على شبكة 5GHz لو الراوتر بيدعمها."
 	}
 	if w.RSSI != 0 && w.RSSI < -75 {
 		advice += " إشارة الواي فاي ضعيفة دلوقتي، قرّب من الراوتر."
@@ -1344,6 +1460,7 @@ func speedDiag(w wifiInfo, lastSpeed int64) map[string]any {
 	return map[string]any{
 		"band": band, "freqMHz": w.FreqMHz, "linkMbps": w.LinkMbps,
 		"rssi": w.RSSI, "lastSpeedBps": lastSpeed, "advice": advice,
+		"link": phoneLink,
 	}
 }
 
@@ -1571,7 +1688,7 @@ func (s *server) discoveryResponder() {
 		// a LAN stranger cannot redirect the phone to a fake PC.
 		reply, _ := json.Marshal(map[string]any{
 			"app": "wasel", "name": s.pcName, "port": s.port, "hosts": lanHosts(),
-			"tls": true,
+			"cableHosts": cableHosts(), "tls": true,
 		})
 		_, _ = conn.WriteTo(reply, addr)
 	}

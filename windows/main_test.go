@@ -143,10 +143,48 @@ func TestDavDisplayNameDuplicates(t *testing.T) {
 }
 
 func TestSpeedDiagBands(t *testing.T) {
-	if d := speedDiag(wifiInfo{FreqMHz: 2437, LinkMbps: 72, RSSI: -60}, 4<<20); d["band"] != "2.4GHz" {
+	if d := speedDiag(wifiInfo{FreqMHz: 2437, LinkMbps: 72, RSSI: -60}, 4<<20, "wifi"); d["band"] != "2.4GHz" {
 		t.Fatalf("2.4GHz not detected: %v", d)
 	}
-	if d := speedDiag(wifiInfo{FreqMHz: 5200, LinkMbps: 866, RSSI: -50}, 40<<20); d["band"] != "5GHz" {
+	if d := speedDiag(wifiInfo{FreqMHz: 5200, LinkMbps: 866, RSSI: -50}, 40<<20, "wifi"); d["band"] != "5GHz" {
 		t.Fatalf("5GHz not detected: %v", d)
+	}
+}
+
+// v1.6.1 USB cable mode: tethering subnet / RNDIS names classify as
+// cable, cable hosts sort first, phone link classification and the
+// cable speed diagnostic.
+func TestCableDetection(t *testing.T) {
+	if !isCableSubnetIP(net.ParseIP("192.168.42.129")) {
+		t.Fatal("tethering gateway not cable subnet")
+	}
+	if isCableSubnetIP(net.ParseIP("192.168.1.5")) {
+		t.Fatal("home LAN misclassified as cable")
+	}
+	for _, n := range []string{"Remote NDIS based Internet Sharing Device",
+		"RNDIS", "USB Ethernet", "cdc_ncm", "usb0"} {
+		if !isCableIfaceName(n) {
+			t.Fatalf("iface %q not cable", n)
+		}
+	}
+	if isCableIfaceName("Intel Wi-Fi 6 AX201") || isCableIfaceName("Realtek PCIe GbE") {
+		t.Fatal("wifi/ethernet misclassified as cable")
+	}
+	if hostScore("192.168.42.10") >= hostScore("192.168.1.10") {
+		t.Fatal("cable host must sort before wifi host")
+	}
+	if got := classifyPhoneLink("192.168.42.129"); got != "cable" {
+		t.Fatalf("classifyPhoneLink tether = %q", got)
+	}
+	if got := classifyPhoneLink("192.168.1.20"); got != "wifi" {
+		t.Fatalf("classifyPhoneLink lan = %q", got)
+	}
+	if got := classifyPhoneLink(""); got != "" {
+		t.Fatalf("classifyPhoneLink empty = %q", got)
+	}
+	// Cable wins over the 2.4GHz warning in the diagnostic.
+	d := speedDiag(wifiInfo{FreqMHz: 2437, LinkMbps: 72, RSSI: -60}, 4<<20, "cable")
+	if d["link"] != "cable" {
+		t.Fatalf("cable diag link = %v", d)
 	}
 }

@@ -224,6 +224,18 @@ const dashboardHTML = `<!doctype html>
   </div>
 
   <section class="card" style="margin-top:20px">
+    <h2>النقل بالكابل (أسرع حاجة) ⚡</h2>
+    <p class="sub">لو الواي فاي عندك 2.4GHz وسرعة النقل قليلة، الكابل هو الحل: النقل بيعدي في كابل USB مباشرة بسرعة أكبر بكتير، وبرضه من غير ما يسحب من الباقة.</p>
+    <div class="steps">
+      <div class="step"><span class="num">١</span><span>وصّل الموبايل بالكمبيوتر بكابل USB (كابل الشحن نفسه).</span></div>
+      <div class="step"><span class="num">٢</span><span>على الموبايل: افتح واصل ودوس «فتح إعدادات ربط USB» في خانة الكابل، وفعّل «ربط USB / USB tethering».</span></div>
+      <div class="step"><span class="num">٣</span><span><b>اقفل بيانات الهاتف</b> على الموبايل، عشان الكمبيوتر ما يستخدمش باقتك في أي حاجة تانية. واصل نفسه بينقل محليًا بس ومش بيطلع على الإنترنت أبدًا.</span></div>
+      <div class="step"><span class="num">٤</span><span>خلاص — واصل هيكتشف الكابل لوحده ويحوّل النقل عليه. لو فصلت الكابل هيرجع للواي فاي لوحده ويكمّل النقل من مكانه.</span></div>
+    </div>
+    <div class="speed-diag" id="cableState" role="status" aria-live="polite">الكابل مش متوصل دلوقتي — النقل شغال على الواي فاي.</div>
+  </section>
+
+  <section class="card" style="margin-top:20px">
     <h2>ملفات الموبايل</h2>
     <p class="sub">شوف ملفات موبايلك من هنا واختار اللي عايزه ونزّله على الكمبيوتر. لازم تفعّل «السماح للكمبيوتر بتصفح ملفاتي» من تطبيق الموبايل الأول — وتقدر تقفله في أي وقت.</p>
     <div class="crumbs" id="phoneCrumbs"></div>
@@ -265,7 +277,7 @@ const dashboardHTML = `<!doctype html>
     <div class="state" id="updProgress"></div>
   </section>
 
-  <footer>لأسرع نقل: خلي الجهازين على واي فاي 5GHz وقريبين من الراوتر.<br>النقل بيتم داخل شبكتك المحلية مباشرة ومشفّر بـ TLS — الملفات لا تمر على الإنترنت ولا على أي خادم خارجي.<br>واصل <span id="ver"></span></footer>
+  <footer>لأسرع نقل: وصّل كابل USB من خانة «النقل بالكابل»، أو خلي الجهازين على واي فاي 5GHz وقريبين من الراوتر.<br>النقل بيتم داخل شبكتك المحلية مباشرة ومشفّر بـ TLS — الملفات لا تمر على الإنترنت ولا على أي خادم خارجي.<br>واصل <span id="ver"></span></footer>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -406,6 +418,20 @@ function renderFiles(s){
     if(!seen.has(key)){el.remove();fileEls.delete(key)}
   }
 }
+let lastCableText='';
+function renderCable(s){
+  const c=s.cable||{};
+  let txt;
+  if(c.phoneLink==='cable'&&s.phoneState==='connected'){
+    txt='<b>متصل بالكابل ⚡</b> — النقل شغال على كابل USB بأعلى سرعة.'
+      +(c.mobileDataOn?'<br><b>تنبيه:</b> بيانات الهاتف شغالة على الموبايل — اقفلها عشان الكمبيوتر ما يسحبش من باقتك في حاجة تانية.':'');
+  }else if(c.present){
+    txt='<b>الكابل متوصل بالكمبيوتر</b> — فعّل «ربط USB» على الموبايل واقفل بيانات الهاتف، وواصل هيحوّل لوحده.';
+  }else{
+    txt='الكابل مش متوصل دلوقتي — النقل شغال على الواي فاي. وصّل كابل USB وفعّل «ربط USB» على الموبايل لأسرع نقل.';
+  }
+  if(txt!==lastCableText){lastCableText=txt;$('cableState').innerHTML=txt}
+}
 function renderSpeedDiag(s){
   const d=s.speed||{};
   let txt='';
@@ -445,7 +471,7 @@ async function tick(){
       const banner=$('connBanner');
       banner.className='conn-banner show'+(fresh?' on':'');
       $('connBannerText').textContent=fresh
-        ?('الموبايل متصل الآن'+(s.lastPhone?' ('+s.lastPhone+')':'')+' — اتصال مشفّر وجاهز لاستقبال الملفات')
+        ?('الموبايل متصل الآن'+(s.lastPhone?' ('+s.lastPhone+')':'')+((s.cable&&s.cable.phoneLink==='cable')?' — بالكابل ⚡ أسرع حاجة':' — بالواي فاي')+' · اتصال مشفّر وجاهز لاستقبال الملفات')
         :pstate==='waking'
           ?'التلفون نايم أو بيصحى (الشاشة مقفولة) — الاتصال بيرجع لوحده، دوس «تحديث» لو عايز تسرّعه'
           :(s.lastPhone?'الموبايل غير متصل دلوقتي — أول ما يرجع على نفس الشبكة هيتصل لوحده'
@@ -455,7 +481,7 @@ async function tick(){
         loadPhone(phonePath,true);
       }
     }
-    $('liveText').textContent=fresh?('متصل بالموبايل: '+(s.lastPhone||'الموبايل')+' — اتصال مشفّر وجاهز للنقل')
+    $('liveText').textContent=fresh?('متصل بالموبايل: '+(s.lastPhone||'الموبايل')+((s.cable&&s.cable.phoneLink==='cable')?' — بالكابل ⚡':' — بالواي فاي')+' · اتصال مشفّر وجاهز للنقل')
       :pstate==='waking'?('التلفون نايم/بيصحى ('+(s.lastPhone||'الموبايل')+'، آخر رد '+ago(Math.max(0,s.now-s.lastSeen))+') — هيرجع لوحده حتى والشاشة مقفولة')
       :(s.lastPhone?('الموبايل مش متصل دلوقتي ('+s.lastPhone+'، آخر اتصال '+ago(Math.max(0,s.now-s.lastSeen))+') — هيتصل لوحده أول ما يرجع على نفس الشبكة'):'بانتظار الموبايل — امسح QR مرة واحدة وهيتصل لوحده بعد كده');
     renderUpdate(s.update);
@@ -463,6 +489,7 @@ async function tick(){
     renderTransfers(s);
     renderFiles(s);
     renderSpeedDiag(s);
+    renderCable(s);
   }catch(e){}
 }
 let phonePath='root',phoneEntries=[],phoneLoaded=false,phoneBusy=false,phoneAttempted=false,phonePendingRefresh=false;

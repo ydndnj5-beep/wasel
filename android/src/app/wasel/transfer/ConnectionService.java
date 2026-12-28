@@ -356,6 +356,56 @@ public class ConnectionService extends Service {
         }
     }
 
+    /** Cable link state (v1.6.1): USB tethering interface present?
+     *  Mobile data on? Reported to the PC with every poll so both
+     *  UIs can show «متصل بالكابل ⚡» and warn about the data plan. */
+    public static JSONObject linkInfo(Context ctx) {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("cable", cableTetheringActive());
+            o.put("mobileDataOn", mobileDataOn(ctx));
+        } catch (Exception ignored) {
+        }
+        return o;
+    }
+
+    public static boolean cableTetheringActive() {
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> ifs =
+                    java.net.NetworkInterface.getNetworkInterfaces();
+            while (ifs != null && ifs.hasMoreElements()) {
+                java.net.NetworkInterface ni = ifs.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                String name = ni.getName() == null ? ""
+                        : ni.getName().toLowerCase(java.util.Locale.US);
+                boolean named = name.contains("rndis") || name.contains("usb")
+                        || name.contains("ncm") || name.startsWith("tether");
+                java.util.Enumeration<java.net.InetAddress> addrs =
+                        ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    String ip = addrs.nextElement().getHostAddress();
+                    if (ip != null && ip.startsWith("192.168.42.")) return true;
+                    if (named && ip != null && ip.contains(".")) return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    public static boolean mobileDataOn(Context ctx) {
+        try {
+            android.telephony.TelephonyManager tm =
+                    (android.telephony.TelephonyManager) ctx.getApplicationContext()
+                            .getSystemService(Context.TELEPHONY_SERVICE);
+            if (tm != null && Build.VERSION.SDK_INT >= 26) {
+                return tm.isDataEnabled();
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
     public static void stop(Context ctx) {
         try {
             ctx.stopService(new Intent(ctx, ConnectionService.class));
@@ -490,7 +540,9 @@ public class ConnectionService extends Service {
                             && !"needs-rescan".equals(r)) {
                         savePairing(pairing);
                         setStatus("واصل متصل بـ " + pairing.name
-                                + " — النقل محلي ومشفّر");
+                                + (WaselClient.isCableHost(pairing.activeHost)
+                                        ? " — بالكابل ⚡ أسرع حاجة"
+                                        : " — النقل محلي ومشفّر"));
                     } else if (r == null && now - lastDiscoveryAt > 15000) {
                         lastDiscoveryAt = now;
                         rediscover(pairing);
@@ -499,7 +551,7 @@ public class ConnectionService extends Service {
                 // Long-poll: returns instantly when the PC queues work,
                 // otherwise holds ~20s — screen off included, because
                 // this service + wake/wifi locks keep the CPU/network up.
-                org.json.JSONArray cmds = client.pollCommands(pairing, browseEnabled(), wifiInfo(this));
+                org.json.JSONArray cmds = client.pollCommands(pairing, browseEnabled(), wifiInfo(this), linkInfo(this));
                 lastPollOkAt = System.currentTimeMillis();
                 backoffMs = 1000;
                 if (cmds != null) {
@@ -534,7 +586,10 @@ public class ConnectionService extends Service {
                         && !"needs-rescan".equals(r)) {
                     if (!found.name.equals(pairing.name)) pairing.name = found.name;
                     savePairing(pairing);
-                    setStatus("واصل متصل بـ " + pairing.name + " — النقل محلي ومشفّر");
+                    setStatus("واصل متصل بـ " + pairing.name
+                            + (WaselClient.isCableHost(pairing.activeHost)
+                                    ? " — بالكابل ⚡ أسرع حاجة"
+                                    : " — النقل محلي ومشفّر"));
                     return;
                 }
                 pairing.hosts = oldHosts;

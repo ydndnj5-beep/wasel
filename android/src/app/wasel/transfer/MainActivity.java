@@ -112,6 +112,7 @@ public class MainActivity extends Activity {
     private Button updateButton;
     private LinearLayout fileListBox;
     private TextView wifiText;
+    private TextView cableStatus;
     // Keyed file rows (v1.6.0 flicker fix): created once per file and
     // updated in place, never rebuilt on progress ticks.
     private static final class FileRow {
@@ -367,6 +368,30 @@ public class MainActivity extends Activity {
         root.addView(sendButton, Ui.matchWrap());
         Ui.margins(sendButton, this, 0, 18, 0, 0);
 
+        // USB cable card (v1.6.1): fastest path when Wi-Fi is slow
+        // (e.g. a 2.4GHz-only router). Guidance + live state; Wasel
+        // switches to the cable by itself once tethering is on.
+        LinearLayout cableCard = card(root, 16);
+        cableCard.addView(Ui.text(this, "النقل بالكابل (أسرع حاجة) ⚡", 18, Ui.TEXT, true),
+                Ui.matchWrap());
+        TextView cableSub = Ui.text(this,
+                "١) وصّل التلفون بالكمبيوتر بكابل USB (كابل الشحن نفسه).\n"
+                        + "٢) دوس الزرار اللي تحت وفعّل «ربط USB / USB tethering».\n"
+                        + "٣) اقفل بيانات الهاتف، عشان الكمبيوتر ما يسحبش من باقتك "
+                        + "في أي حاجة تانية — واصل نفسه بينقل محليًا بس.\n"
+                        + "٤) خلاص، واصل هيكتشف الكابل ويحوّل النقل عليه لوحده، "
+                        + "ولو فصلته هيرجع للواي فاي ويكمّل من مكانه.",
+                13.5f, Ui.MUTED, false);
+        cableCard.addView(cableSub, Ui.matchWrap());
+        Ui.margins(cableSub, this, 0, 6, 0, 0);
+        Button tetherButton = Ui.primaryButton(this, "فتح إعدادات ربط USB");
+        tetherButton.setOnClickListener(v -> openTetheringSettings());
+        cableCard.addView(tetherButton, Ui.matchWrap());
+        Ui.margins(tetherButton, this, 0, 12, 0, 0);
+        cableStatus = Ui.text(this, "", 13.5f, Ui.MUTED, false);
+        cableCard.addView(cableStatus, Ui.matchWrap());
+        Ui.margins(cableStatus, this, 0, 10, 0, 0);
+
         // Phone browsing consent card (v1.4.0): OFF until the user
         // enables it. Only the paired computer can browse, over the
         // same pinned-TLS + token channel; turning this off revokes
@@ -563,7 +588,10 @@ public class MainActivity extends Activity {
         }
         // Badge + card border mirror the state so it reads instantly.
         if (connected) {
-            statusBadge.setText("●  متصل الآن بالكمبيوتر  ·  اتصال مشفّر");
+            statusBadge.setText(pairing != null
+                    && WaselClient.isCableHost(pairing.activeHost)
+                    ? "●  متصل بالكابل ⚡  ·  اتصال مشفّر"
+                    : "●  متصل الآن بالكمبيوتر  ·  اتصال مشفّر");
             statusBadge.setTextColor(Ui.LIME);
             statusBadge.setBackground(Ui.outline(this, Ui.LIME, Ui.RADIUS_PILL));
             deviceCard.setBackground(Ui.cardAccent(this, Ui.LIME));
@@ -719,8 +747,52 @@ public class MainActivity extends Activity {
         return row;
     }
 
+    private void openTetheringSettings() {
+        String[] actions = {"android.settings.TETHER_SETTINGS",
+                Settings.ACTION_WIRELESS_SETTINGS, Settings.ACTION_SETTINGS};
+        for (String action : actions) {
+            try {
+                startActivity(new Intent(action));
+                return;
+            } catch (Exception ignored) {
+            }
+        }
+        Toast.makeText(this, "افتح الإعدادات وابحث عن «ربط USB»",
+                Toast.LENGTH_LONG).show();
+    }
+
+    /** Cable card live state + mobile-data warning. */
+    private void refreshCableUi() {
+        if (cableStatus == null) return;
+        boolean cable = ConnectionService.cableTetheringActive();
+        boolean dataOn = ConnectionService.mobileDataOn(this);
+        boolean onCable = pairing != null
+                && WaselClient.isCableHost(pairing.activeHost);
+        String txt;
+        int color = Ui.MUTED;
+        if (onCable && connected) {
+            txt = "● متصل بالكابل ⚡ — النقل شغال بأعلى سرعة.";
+            color = Ui.LIME;
+        } else if (cable) {
+            txt = "الكابل متوصل وربط USB شغال — بنحوّل الاتصال عليه…";
+            color = Ui.TEAL;
+        } else {
+            txt = "الكابل مش متوصل دلوقتي — النقل شغال على الواي فاي.";
+        }
+        if (cable && dataOn) {
+            txt += "\nتنبيه: بيانات الهاتف شغالة — اقفلها عشان الكمبيوتر "
+                    + "ما يسحبش من باقتك في حاجة تانية.";
+            color = Ui.AMBER;
+        }
+        if (!txt.equals(cableStatus.getText().toString())) {
+            cableStatus.setText(txt);
+        }
+        cableStatus.setTextColor(color);
+    }
+
     /** Speed diagnostic: Wi-Fi band/link/signal in plain Arabic. */
     private void refreshWifiUi() {
+        refreshCableUi();
         if (wifiText == null) return;
         org.json.JSONObject wifi = ConnectionService.wifiInfo(this);
         if (wifi == null) {
@@ -742,7 +814,7 @@ public class MainActivity extends Activity {
         if (rssi != 0) sb.append(" · إشارة ").append(rssi).append(" dBm");
         if ("2.4GHz".equals(band)) {
             sb.append("\nدي شبكة 2.4GHz وسرعتها القصوى قليلة (غالبًا 3–6 ميجا/ثانية). "
-                    + "وصّل التلفون على شبكة 5GHz بتاعة الراوتر لأسرع نقل.");
+                    + "أسرع حل: خانة «النقل بالكابل» تحت، أو شبكة 5GHz لو الراوتر بيدعمها.");
             wifiText.setTextColor(Ui.AMBER);
         } else {
             if (rssi != 0 && rssi < -75) {
@@ -933,6 +1005,7 @@ public class MainActivity extends Activity {
     private final Runnable heartbeatTick = new Runnable() {
         @Override
         public void run() {
+            refreshCableUi();
             if (pairing != null && !sending && !authFailed && !fingerprintFailed) reconnect(false);
             long delay;
             if (connected) {

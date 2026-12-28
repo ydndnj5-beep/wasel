@@ -218,7 +218,7 @@ def main():
         status, body = dash_req("/v1/status")
         st = json.loads(body)
         assert len(st["files"]) >= 4 and st["lastPhone"] == "هاتف تجريبي", st
-        assert st["version"] == "1.6.0" and st["phoneConnected"] is True, st
+        assert st["version"] == "1.6.1" and st["phoneConnected"] is True, st
         assert st["tls"] is True and st["fingerprint"] == fingerprint, st
         assert "manifestUrl" not in st["update"], st["update"]
         print(f"PASS dashboard status: {len(st['files'])} files, phone connected live over TLS, v{st['version']}")
@@ -386,7 +386,7 @@ def main():
             "media:downloads:42": b"R" * 1234,
             "media:audio:8": b"A" * 555,
         }
-        def simulate_phone(enabled, entries=None, rounds=1, delay=0, wifi=None):
+        def simulate_phone(enabled, entries=None, rounds=1, delay=0, wifi=None, link=None):
             """Long-poll and answer commands like the Android service."""
             def answer(cmd):
                 if cmd["type"] in ("list", "search"):
@@ -457,6 +457,8 @@ def main():
                     poll_body = {"browseEnabled": enabled}
                     if wifi:
                         poll_body["wifi"] = wifi
+                    if link:
+                        poll_body["link"] = link
                     st_, bd = phone_req("/v1/phone/poll", tok3, fp3, "POST",
                                         data=json.dumps(poll_body).encode())
                     cmds = json.loads(bd).get("commands") or []
@@ -704,6 +706,22 @@ def main():
         assert st["speed"]["band"] == "2.4GHz" and "5GHz" in st["speed"]["advice"], st["speed"]
         print("PASS speed diagnostic detects 2.4GHz and advises 5GHz")
 
+        # --- USB cable mode (v1.6.1): hello advertises cable hosts,
+        # phone link report (cable + mobile data warning) reaches the
+        # dashboard status, cable card present in the UI.
+        st_, bd = phone_req("/v1/hello", tok3, fp3, "POST", data=b"")
+        hello = json.loads(bd)
+        assert st_ == 200 and "hosts" in hello and "cableHosts" in hello, hello
+        simulate_phone(True, link={"cable": True, "mobileDataOn": True})
+        dash_req("/v1/phone/list", "POST",
+                 {"Content-Type": "application/json"},
+                 json.dumps({"path": "root", "refresh": True}).encode())
+        st = json.loads(dash_req("/v1/status")[1])
+        assert st["cable"]["phoneCable"] is True, st["cable"]
+        assert st["cable"]["mobileDataOn"] is True, st["cable"]
+        assert "present" in st["cable"] and "phoneLink" in st["cable"], st["cable"]
+        print("PASS cable mode: hello advertises hosts/cableHosts, link report + data warning in status")
+
         # --- Explorer WebDAV (v1.6.0): loopback + token, read-only
         st = json.loads(dash_req("/v1/status")[1])
         dav_url = st["explorer"]["url"]
@@ -772,6 +790,8 @@ def main():
         assert "فتح في مستكشف ويندوز" in html, "Explorer button missing"
         assert "data-isdir" in html, "folder checkbox missing"
         assert "speedDiag" in html, "speed diagnostic missing"
+        assert "النقل بالكابل" in html and "cableState" in html, "cable card missing"
+        assert "ربط USB" in html and "بيانات الهاتف" in html, "cable steps/warning missing"
         print("PASS dashboard calm (no looping animation) with quit control")
 
         status, _ = dash_req("/v1/quit", "POST", {}, b"")

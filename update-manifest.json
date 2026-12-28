@@ -1,17 +1,17 @@
 {
   "app": "wasel",
-  "version": "1.6.0",
-  "versionCode": 14,
-  "notes": "واصل 1.6.0: نقل أسرع بمسارات متوازية وتشخيص شبكة (2.4GHz ولا 5GHz)، صفوف نقل ثابتة من غير اختفاء، مربع لتنزيل مجلد كامل بترتيبه، ملفات الموبايل في مستكشف ويندوز، وإيقاف مؤقت واستئناف وإلغاء لكل نقل.",
-  "publishedAt": "2026-12-28T18:07:21Z",
+  "version": "1.6.1",
+  "versionCode": 15,
+  "notes": "واصل 1.6.1: خانة النقل بالكابل (أسرع حاجة) — وصّل كابل USB وفعّل ربط USB واقفل بيانات الهاتف، وواصل هيحوّل النقل للكابل لوحده بسرعة قصوى ويرجع للواي فاي لو فصلته، مع تنبيه لو بيانات الهاتف شغالة عشان الباقة.",
+  "publishedAt": "2026-12-28T18:20:36Z",
   "windows": {
-    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.6.0/Wasel-Windows.exe",
-    "sha256": "87908d2b67941a34281933bdaabf3dce842895404607a815617eb00773e99039",
-    "size": 7607808
+    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.6.1/Wasel-Windows.exe",
+    "sha256": "aa9591f160be10ae1d796d0b3a120c7a5d8948b3afae600a10acdc1d0fd58a46",
+    "size": 7620096
   },
   "android": {
-    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.6.0/Wasel-Android.apk",
-    "sha256": "810c332f72ab4e0a3cc857beb4ef568429d5555fb4f0017750c468cb99ec8aa2",
-    "size": 427221
+    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.6.1/Wasel-Android.apk",
+    "sha256": "8bdf64f83a3594b2f1b3c5b9f03ce2d3653638872653bc701bcff4c648389b62",
+    "size": 431317
   }
 }

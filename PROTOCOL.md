@@ -153,6 +153,23 @@ With consent OFF the phone refuses every command (`browse_disabled`).
   writes return 405. Windows' redirector default 50 MB file limit
   applies in Explorer; in-app download has no such limit.
 
+## USB cable mode (v1.6.1)
+
+Android USB tethering puts the PC on a RNDIS/NCM adapter, typically
+192.168.42.0/24 (phone = gateway .129) — still private LAN, so the
+local-only guard covers it unchanged. The PC classifies interfaces
+(cable subnet or RNDIS/USB/NCM name), advertises cable addresses
+first in the QR payload (`cableHosts`), discovery replies and every
+`/v1/hello` response (`hosts` + `cableHosts`). The phone merges
+advertised hosts on hello and always tries cable hosts first, so
+plugging the cable in switches the session automatically and
+unplugging falls back to Wi-Fi; transfers resume from covered
+ranges either way. The phone reports `link:{cable,mobileDataOn}`
+with each poll; both UIs show «متصل بالكابل ⚡» vs Wi-Fi and warn
+when mobile data is on (the PC must never draw on the phone plan —
+Wasel itself never routes to the internet). Cable tuning: 8 parallel
+range streams × 8 MiB chunks (Wi-Fi: 4 × 4 MiB).
+
 ## In-app updates (v1.1+)
 
 Both apps check a small JSON manifest at the embedded stable HTTPS URL

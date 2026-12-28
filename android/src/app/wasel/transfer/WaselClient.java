@@ -84,6 +84,14 @@ public final class WaselClient {
         return out;
     }
 
+    /** USB tethering subnet: Android gives the PC 192.168.42.x with
+     *  the phone as gateway when «ربط USB» is on. Still private LAN,
+     *  so the local-only guard covers it unchanged. */
+    public static boolean isCableHost(String host) {
+        return host != null && host.startsWith("192.168.42.")
+                && isPrivateLanHost(host);
+    }
+
     static final String NON_LAN_ERROR =
             "العنوان ده مش عنوان شبكة محلية، وواصل بيرفض يتصل بأي عنوان "
             + "بره الشبكة المحلية عشان النقل ما يسحبش من الباقة أبدًا. "
@@ -157,9 +165,19 @@ public final class WaselClient {
         }
 
         List<String> orderedHosts() {
+            // USB cable first (v1.6.1): when the cable is plugged in
+            // and tethering is on, the PC advertises a 192.168.42.x
+            // address — always try it before Wi-Fi so the session
+            // switches to the fastest path by itself, and falls back
+            // to Wi-Fi when the cable is unplugged.
             List<String> out = new ArrayList<>();
+            for (String h : hosts) {
+                if (isCableHost(h) && !out.contains(h)) out.add(h);
+            }
             if (activeHost != null && hosts.contains(activeHost)
-                    && isPrivateLanHost(activeHost)) out.add(activeHost);
+                    && isPrivateLanHost(activeHost) && !out.contains(activeHost)) {
+                out.add(activeHost);
+            }
             for (String h : hosts) {
                 if (isPrivateLanHost(h) && !out.contains(h)) out.add(h);
             }
@@ -327,6 +345,27 @@ public final class WaselClient {
                 int code = c.getResponseCode();
                 if (code == 200) {
                     p.activeHost = host;
+                    // Adopt the PC's current addresses (v1.6.1): if a
+                    // cable was just plugged in, its 192.168.42.x
+                    // address arrives here and orderedHosts() will
+                    // prefer it on the very next hello — automatic
+                    // switch to cable, automatic fallback to Wi-Fi.
+                    try {
+                        JSONObject o = new JSONObject(readAll(c.getInputStream()));
+                        JSONArray hs = o.optJSONArray("hosts");
+                        if (hs != null) {
+                            List<String> raw = new ArrayList<>();
+                            for (int i = 0; i < hs.length(); i++) {
+                                raw.add(hs.optString(i));
+                            }
+                            List<String> merged = filterLanHosts(raw);
+                            for (String h : p.hosts) {
+                                if (!merged.contains(h)) merged.add(h);
+                            }
+                            if (!merged.isEmpty()) p.hosts = merged;
+                        }
+                    } catch (Exception ignored) {
+                    }
                     return host;
                 }
                 if (code == 401) return "unauthorized";
@@ -368,6 +407,8 @@ public final class WaselClient {
             targets.add(InetAddress.getByName("255.255.255.255"));
             // Hotspot subnet broadcast (phone is gateway 192.168.43.1).
             targets.add(InetAddress.getByName("192.168.43.255"));
+            // USB tethering subnet broadcast (phone is gateway .129).
+            targets.add(InetAddress.getByName("192.168.42.255"));
             for (InetAddress t : targets) {
                 try {
                     socket.send(new DatagramPacket(data, data.length, t, DISCOVERY_PORT));
@@ -398,7 +439,11 @@ public final class WaselClient {
                     String from = packet.getAddress().getHostAddress();
                     if (!isPrivateLanHost(from)) continue;
                     if (!p.hosts.contains(from)) p.hosts.add(0, from);
+                    // Cable address wins even if the reply came via Wi-Fi.
                     p.activeHost = from;
+                    for (String h : p.hosts) {
+                        if (isCableHost(h)) { p.activeHost = h; break; }
+                    }
                     boolean dup = false;
                     for (Pairing q : found) if (q.name.equals(p.name) && q.port == p.port) dup = true;
                     if (!dup) found.add(p);
@@ -552,6 +597,18 @@ public final class WaselClient {
     private static final long PARALLEL_MIN_BYTES = 8L << 20;
     private static final long CHUNK_BYTES = 4L << 20;
     private static final int PARALLEL_STREAMS = 4;
+    // Cable tuning (v1.6.1): USB has far more headroom than 2.4GHz
+    // Wi-Fi, so use more streams and bigger chunks to saturate it.
+    private static final long CABLE_CHUNK_BYTES = 8L << 20;
+    private static final int CABLE_PARALLEL_STREAMS = 8;
+
+    static int parallelStreamsFor(String host) {
+        return isCableHost(host) ? CABLE_PARALLEL_STREAMS : PARALLEL_STREAMS;
+    }
+
+    static long chunkBytesFor(String host) {
+        return isCableHost(host) ? CABLE_CHUNK_BYTES : CHUNK_BYTES;
+    }
 
     public static boolean shouldParallel(long size) {
         return size >= PARALLEL_MIN_BYTES;
@@ -618,10 +675,11 @@ public final class WaselClient {
                 // Sequential-mode partial: prefix is already there.
                 covered.add(new long[]{0, st.received});
             }
+            long chunkBytes = chunkBytesFor(p.activeHost);
             List<long[]> chunks = new ArrayList<>();
             for (long[] m : missingRanges(covered, size)) {
-                for (long s0 = m[0]; s0 < m[1]; s0 += CHUNK_BYTES) {
-                    chunks.add(new long[]{s0, Math.min(m[1], s0 + CHUNK_BYTES)});
+                for (long s0 = m[0]; s0 < m[1]; s0 += chunkBytes) {
+                    chunks.add(new long[]{s0, Math.min(m[1], s0 + chunkBytes)});
                 }
             }
             if (chunks.isEmpty()) return fileName;
@@ -646,7 +704,7 @@ public final class WaselClient {
                 }
             };
 
-            ExecutorService pool = Executors.newFixedThreadPool(PARALLEL_STREAMS);
+            ExecutorService pool = Executors.newFixedThreadPool(parallelStreamsFor(p.activeHost));
             List<Future<?>> futures = new ArrayList<>();
             for (long[] chunk : chunks) {
                 futures.add(pool.submit(() -> {
@@ -877,9 +935,17 @@ public final class WaselClient {
      *  diagnostic shown on both devices. */
     public org.json.JSONArray pollCommands(Pairing p, boolean browseEnabled,
                                            JSONObject wifi) throws Exception {
+        return pollCommands(p, browseEnabled, wifi, null);
+    }
+
+    /** Long-poll, also reporting cable/mobile-data link state. */
+    public org.json.JSONArray pollCommands(Pairing p, boolean browseEnabled,
+                                           JSONObject wifi, JSONObject link)
+            throws Exception {
         JSONObject body = new JSONObject();
         body.put("browseEnabled", browseEnabled);
         if (wifi != null) body.put("wifi", wifi);
+        if (link != null) body.put("link", link);
         HttpURLConnection c = open(p, p.activeHost, "/v1/phone/poll", "POST");
         c.setReadTimeout(30000); // long-poll window + margin
         c.setDoOutput(true);

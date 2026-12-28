@@ -570,8 +570,18 @@ func (s *server) handlePhonePoll(w http.ResponseWriter, r *http.Request) {
 			LinkMbps int `json:"linkMbps"`
 			RSSI     int `json:"rssi"`
 		} `json:"wifi"`
+		Link *struct {
+			Cable        bool `json:"cable"`
+			MobileDataOn bool `json:"mobileDataOn"`
+		} `json:"link"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req)
+	if req.Link != nil {
+		s.mu.Lock()
+		s.link = linkInfo{Cable: req.Link.Cable,
+			MobileDataOn: req.Link.MobileDataOn, At: time.Now().Unix()}
+		s.mu.Unlock()
+	}
 	if req.Wifi != nil {
 		s.mu.Lock()
 		s.wifi = wifiInfo{FreqMHz: req.Wifi.FreqMHz, LinkMbps: req.Wifi.LinkMbps,
