@@ -10,8 +10,9 @@ Usage:
       --android build/Wasel-Android.apk \
       --out update-manifest.json
 
-Upload the EXE, APK and this manifest to the same release, then paste the
-manifest's stable HTTPS URL once into both apps (dashboard / phone app).
+Upload the EXE, APK and this manifest to the same GitHub release. The
+apps already embed the stable latest-manifest URL and fetch it
+cache-busted, so the new release is picked up immediately.
 """
 import argparse
 import hashlib

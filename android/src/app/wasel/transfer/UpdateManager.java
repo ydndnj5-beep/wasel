@@ -25,8 +25,8 @@ import java.security.MessageDigest;
  */
 final class UpdateManager {
 
-    static final int CURRENT_VERSION_CODE = 5;
-    static final String CURRENT_VERSION_NAME = "1.3.1";
+    static final int CURRENT_VERSION_CODE = 6;
+    static final String CURRENT_VERSION_NAME = "1.3.2";
 
     /** Embedded update source (GitHub Releases). Hidden from the user:
      *  the updates card is one button, no link handling at all. */
@@ -67,6 +67,22 @@ final class UpdateManager {
         } catch (Exception e) {
             return "الرابط غير صالح";
         }
+    }
+
+    /**
+     * Appends a unique t=<millis> query parameter so no cache (CDN, proxy,
+     * HttpURLConnection) can serve a stale manifest or APK. Validation runs
+     * on the result too, so this can never weaken the URL rules.
+     */
+    static String cacheBust(String raw) throws Exception {
+        String error = validateUrl(raw);
+        if (error != null) throw new Exception(error);
+        String url = raw.trim();
+        String sep = url.contains("?") ? "&" : "?";
+        String busted = url + sep + "t=" + System.currentTimeMillis();
+        error = validateUrl(busted);
+        if (error != null) throw new Exception(error);
+        return busted;
     }
 
     static boolean isNewer(Manifest m) {
@@ -119,7 +135,7 @@ final class UpdateManager {
     static Manifest fetchManifest(String manifestUrl) throws Exception {
         String error = validateUrl(manifestUrl);
         if (error != null) throw new Exception(error);
-        HttpURLConnection c = openFollowingRedirects(manifestUrl.trim(), 20000);
+        HttpURLConnection c = openFollowingRedirects(cacheBust(manifestUrl), 20000);
         try {
             if (c.getResponseCode() != 200) {
                 throw new Exception("رابط التحديثات رد بخطأ (" + c.getResponseCode() + ")");
@@ -143,7 +159,7 @@ final class UpdateManager {
         if (m.androidSha256 == null || m.androidSha256.length() != 64) {
             throw new Exception("ملف التحديثات ناقص بصمة التحقق SHA-256 لنسخة الأندرويد");
         }
-        HttpURLConnection c = openFollowingRedirects(m.androidUrl.trim(), 30000);
+        HttpURLConnection c = openFollowingRedirects(cacheBust(m.androidUrl), 30000);
         try {
             if (c.getResponseCode() != 200) {
                 throw new Exception("تنزيل التحديث فشل (" + c.getResponseCode() + ")");
@@ -196,6 +212,9 @@ final class UpdateManager {
             c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(timeoutMs);
             c.setReadTimeout(60000);
+            c.setUseCaches(false);
+            c.setRequestProperty("Cache-Control", "no-cache, no-store, max-age=0");
+            c.setRequestProperty("Pragma", "no-cache");
             c.setRequestProperty("User-Agent", "Wasel/" + CURRENT_VERSION_NAME + " (Android)");
             int code = c.getResponseCode();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {

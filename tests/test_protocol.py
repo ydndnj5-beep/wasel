@@ -211,7 +211,7 @@ def main():
         status, body = dash_req("/v1/status")
         st = json.loads(body)
         assert len(st["files"]) >= 4 and st["lastPhone"] == "هاتف تجريبي", st
-        assert st["version"] == "1.3.1" and st["phoneConnected"] is True, st
+        assert st["version"] == "1.3.2" and st["phoneConnected"] is True, st
         assert st["tls"] is True and st["fingerprint"] == fingerprint, st
         assert "manifestUrl" not in st["update"], st["update"]
         print(f"PASS dashboard status: {len(st['files'])} files, phone connected live over TLS, v{st['version']}")
@@ -227,16 +227,22 @@ def main():
                         "sha256": "1" * 64, "size": 1},
         }
 
+        seen_update_requests = []
+
         class ManifestHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
-                if self.path == "/update-manifest.json":
+                parsed = urllib.parse.urlparse(self.path)
+                seen_update_requests.append((parsed.path, parsed.query,
+                                             self.headers.get("Cache-Control", ""),
+                                             self.headers.get("Pragma", "")))
+                if parsed.path == "/update-manifest.json":
                     data = json.dumps(manifest).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
-                elif self.path == "/Wasel-Windows.exe":
+                elif parsed.path == "/Wasel-Windows.exe":
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(dummy_exe)))
                     self.end_headers()
@@ -273,6 +279,14 @@ def main():
             binary_after = open(os.path.join(ROOT, "build", "wasel-linux-test"), "rb").read()
             assert binary_before == binary_after
             print("PASS update with wrong SHA-256 refused, current version untouched")
+            # Cache-proofing: manifest + asset requests must carry no-cache
+            # headers and a unique t= cache-busting query, every time.
+            assert len(seen_update_requests) >= 3, seen_update_requests
+            for path, query, cc, pragma in seen_update_requests:
+                assert "no-cache" in cc and "no-store" in cc, (path, cc)
+                assert pragma == "no-cache", (path, pragma)
+                assert "t=" in query, (path, query)
+            print("PASS update requests bypass cache (headers + t= query on manifest and asset)")
         finally:
             manifest_server.shutdown()
 

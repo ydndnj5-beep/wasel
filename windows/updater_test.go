@@ -198,3 +198,52 @@ func TestEmbeddedManifestURL(t *testing.T) {
 		t.Fatalf("embedded manifest URL invalid: %v", err)
 	}
 }
+
+func TestUpdateRequestsBypassCache(t *testing.T) {
+	var seen []struct{ path, query, cacheControl, pragma string }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, struct{ path, query, cacheControl, pragma string }{
+			r.URL.Path, r.URL.RawQuery, r.Header.Get("Cache-Control"), r.Header.Get("Pragma")})
+		if strings.HasSuffix(r.URL.Path, ".json") {
+			fmt.Fprintf(w, `{"app":"wasel","version":"9.9.9","versionCode":99}`)
+			return
+		}
+		_, _ = w.Write([]byte("payload"))
+	}))
+	defer srv.Close()
+
+	if _, err := fetchManifest(srv.URL + "/update-manifest.json?channel=stable"); err != nil {
+		t.Fatalf("fetchManifest: %v", err)
+	}
+	payload := []byte("payload")
+	sum := sha256.Sum256(payload)
+	asset := updateAsset{URL: srv.URL + "/Wasel-Windows.exe",
+		SHA256: hex.EncodeToString(sum[:]), Size: int64(len(payload))}
+	if err := downloadVerified(asset, filepath.Join(t.TempDir(), "new.exe"), nil); err != nil {
+		t.Fatalf("downloadVerified: %v", err)
+	}
+	if len(seen) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(seen))
+	}
+	for _, r := range seen {
+		if !strings.Contains(r.cacheControl, "no-cache") || !strings.Contains(r.cacheControl, "no-store") {
+			t.Errorf("%s missing no-cache headers: %q", r.path, r.cacheControl)
+		}
+		if r.pragma != "no-cache" {
+			t.Errorf("%s missing Pragma no-cache: %q", r.path, r.pragma)
+		}
+		if !strings.Contains(r.query, "t=") {
+			t.Errorf("%s missing cache-busting t= query: %q", r.path, r.query)
+		}
+	}
+	if !strings.Contains(seen[0].query, "channel=stable") {
+		t.Errorf("existing query params lost: %q", seen[0].query)
+	}
+	// Cache-busting must not weaken URL validation.
+	if _, err := cacheBustURL("http://example.com/update-manifest.json"); err == nil {
+		t.Error("cacheBustURL accepted plain-http remote URL")
+	}
+	if _, err := fetchManifest("http://example.com/update-manifest.json?t=1"); err == nil {
+		t.Error("fetchManifest accepted plain-http remote URL with cache-buster")
+	}
+}

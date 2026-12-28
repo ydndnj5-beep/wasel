@@ -842,6 +842,8 @@ public class MainActivity extends Activity {
     private void checkForUpdate(boolean manual) {
         if (updateBusy) return;
         String url = manifestUrl();
+        pendingUpdate = null; // never present a stale result as current
+        updateDownloaded = false;
         updateBusy = true;
         setUpdateStatus("بنتحقق من وجود تحديث…", Ui.MUTED);
         updateButton.setEnabled(false);
@@ -874,6 +876,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 runOnUiThread(() -> {
                     updateBusy = false;
+                    pendingUpdate = null;
                     updateButton.setText("حدّث النسخة");
                     updateButton.setEnabled(true);
                     setUpdateStatus("" + e.getMessage(), Ui.DANGER);

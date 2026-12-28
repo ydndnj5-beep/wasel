@@ -30,8 +30,8 @@ import (
 )
 
 const (
-	appVersion     = "1.3.1"
-	appVersionCode = 5
+	appVersion     = "1.3.2"
+	appVersionCode = 6
 	defaultPort    = 47821 // phone-facing TLS port (in the QR code)
 	dashboardPort  = 47823 // loopback-only dashboard port
 	discoveryPort  = 47822

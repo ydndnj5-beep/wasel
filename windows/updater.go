@@ -216,11 +216,51 @@ func updateHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
-func fetchManifest(manifestURL string) (*updateManifest, error) {
-	if err := validateUpdateURL(manifestURL); err != nil {
+// cacheBustURL appends a unique t=<unix millis> query parameter so no
+// intermediary (GitHub CDN, ISP proxy, browser-style cache) can serve a
+// stale manifest or asset. URL validation runs before and after, so the
+// cache-buster can never smuggle an unsafe URL past the rules.
+func cacheBustURL(raw string) (string, error) {
+	if err := validateUpdateURL(raw); err != nil {
+		return "", err
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", fmt.Errorf("الرابط غير صالح")
+	}
+	q := u.Query()
+	q.Set("t", strconv.FormatInt(time.Now().UnixMilli(), 10))
+	u.RawQuery = q.Encode()
+	out := u.String()
+	if err := validateUpdateURL(out); err != nil {
+		return "", err
+	}
+	return out, nil
+}
+
+// newUpdateRequest builds a GET that explicitly refuses cached responses:
+// no-cache headers plus the cache-busting query from cacheBustURL.
+func newUpdateRequest(rawURL string) (*http.Request, error) {
+	busted, err := cacheBustURL(rawURL)
+	if err != nil {
 		return nil, err
 	}
-	resp, err := updateHTTPClient(30 * time.Second).Get(manifestURL)
+	req, err := http.NewRequest(http.MethodGet, busted, nil)
+	if err != nil {
+		return nil, fmt.Errorf("الرابط غير صالح")
+	}
+	req.Header.Set("Cache-Control", "no-cache, no-store, max-age=0")
+	req.Header.Set("Pragma", "no-cache")
+	req.Header.Set("User-Agent", "Wasel/"+appVersion+" (Windows)")
+	return req, nil
+}
+
+func fetchManifest(manifestURL string) (*updateManifest, error) {
+	req, err := newUpdateRequest(manifestURL)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := updateHTTPClient(30 * time.Second).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("تعذر الوصول لرابط التحديثات — اتأكد من الإنترنت والرابط")
 	}
@@ -241,7 +281,11 @@ func downloadVerified(asset updateAsset, destPath string, progress func(done, to
 	if err := validateUpdateURL(asset.URL); err != nil {
 		return err
 	}
-	resp, err := updateHTTPClient(30 * time.Minute).Get(asset.URL)
+	req, err := newUpdateRequest(asset.URL)
+	if err != nil {
+		return err
+	}
+	resp, err := updateHTTPClient(30 * time.Minute).Do(req)
 	if err != nil {
 		return fmt.Errorf("تعذر تنزيل التحديث — اتأكد من الإنترنت وحاول تاني")
 	}
@@ -372,6 +416,9 @@ func (s *server) checkForUpdate() {
 	}
 	manifestURL := s.settings.ManifestURL
 	s.update.busy = true
+	s.update.manifest = nil // never present a stale manifest as current
+	s.update.Version = ""
+	s.update.Notes = ""
 	s.update.State = "checking"
 	s.update.Message = "بنتحقق من وجود تحديث…"
 	s.mu.Unlock()
@@ -414,18 +461,16 @@ func (s *server) applyUpdate() error {
 		s.mu.Unlock()
 		return fmt.Errorf("في عملية تحديث شغالة دلوقتي")
 	}
-	manifest := s.update.manifest
 	s.mu.Unlock()
-	if manifest == nil || compareVersions(manifest.Version, appVersion) <= 0 {
-		// No fresh manifest: check first, then re-evaluate.
-		s.checkForUpdate()
-		s.mu.Lock()
-		manifest = s.update.manifest
-		state := s.update.State
-		s.mu.Unlock()
-		if manifest == nil || state != "available" {
-			return fmt.Errorf("ما فيش تحديث جديد متاح دلوقتي")
-		}
+	// Always fetch a fresh, cache-busted manifest right before downloading,
+	// so an update published moments ago is the one that gets installed.
+	s.checkForUpdate()
+	s.mu.Lock()
+	manifest := s.update.manifest
+	state := s.update.State
+	s.mu.Unlock()
+	if manifest == nil || state != "available" {
+		return fmt.Errorf("ما فيش تحديث جديد متاح دلوقتي")
 	}
 	if err := manifest.validateWindowsAsset(); err != nil {
 		s.setUpdateState(func(u *updateState) { u.State, u.Message = "error", err.Error() })

@@ -90,16 +90,21 @@ Receiver behavior:
 
 ## In-app updates (v1.1+)
 
-Both apps check a small JSON manifest at a stable HTTPS URL (configured
-once in each app and persisted; e.g. a GitHub Releases asset). The check
-runs non-blocking on startup and from a manual button. File transfer
-itself never uses the internet — only update checks/downloads do.
+Both apps check a small JSON manifest at the embedded stable HTTPS URL
+(GitHub Releases `latest` asset; hidden from the user, one update button).
+The check runs non-blocking on startup and from a manual button. File
+transfer itself never uses the internet — only update checks/downloads do.
+Every manifest fetch and asset download bypasses caches: `Cache-Control:
+no-cache, no-store, max-age=0` + `Pragma: no-cache` headers and a unique
+`t=<unix millis>` cache-busting query parameter, so a newly published
+release is seen and downloaded immediately. Stale in-memory results are
+discarded before each check.
 
 ```json
 {
   "app": "wasel",
-  "version": "1.3.1",
-  "versionCode": 4,
+  "version": "1.3.2",
+  "versionCode": 6,
   "notes": "What is new, shown in both apps",
   "publishedAt": "2026-12-26T18:00:00Z",
   "windows": {"url": "https://…/Wasel-Windows.exe", "sha256": "<hex>", "size": 6538752},
