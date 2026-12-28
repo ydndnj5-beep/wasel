@@ -32,6 +32,7 @@ func showAppWindow(url string, quitCh <-chan struct{}) error {
 		return fmt.Errorf("WebView2 runtime unavailable")
 	}
 	defer w.Destroy()
+	applyTitleBarTheme(w.Window())
 	go func() {
 		<-quitCh
 		w.Terminate()
@@ -45,7 +46,47 @@ func showAppWindow(url string, quitCh <-chan struct{}) error {
 var (
 	user32          = syscall.NewLazyDLL("user32.dll")
 	procMessageBoxW = user32.NewProc("MessageBoxW")
+	dwmapi          = syscall.NewLazyDLL("dwmapi.dll")
+	procDwmSetAttr  = dwmapi.NewProc("DwmSetWindowAttribute")
 )
+
+// DWM window attributes (dwmapi.h). Caption/text/border colors need
+// Windows 11 (build 22000+); immersive dark mode works on Windows 10
+// 1809+ (attribute 20, or 19 on the earliest builds). Unsupported
+// attributes simply fail and are ignored — the window still opens.
+const (
+	dwmwaUseImmersiveDarkModeOld = 19
+	dwmwaUseImmersiveDarkMode    = 20
+	dwmwaBorderColor             = 34
+	dwmwaCaptionColor            = 35
+	dwmwaTextColor               = 36
+)
+
+// colorRef converts #RRGGBB UI colors to Win32 COLORREF (0x00BBGGRR).
+func colorRef(rgb uint32) uint32 {
+	return (rgb&0xff)<<16 | (rgb & 0xff00) | (rgb>>16)&0xff
+}
+
+// applyTitleBarTheme colors the native title bar with Wasel's dark
+// identity (dashboard --panel #0d1628, --text #eef3ff, --line #1e2c47)
+// so the window frame matches the program instead of staying white.
+func applyTitleBarTheme(hwnd unsafe.Pointer) {
+	if hwnd == nil || procDwmSetAttr.Find() != nil {
+		return
+	}
+	set := func(attr uint32, value unsafe.Pointer, size uintptr) {
+		procDwmSetAttr.Call(uintptr(hwnd), uintptr(attr), uintptr(value), size)
+	}
+	dark := int32(1)
+	set(dwmwaUseImmersiveDarkMode, unsafe.Pointer(&dark), unsafe.Sizeof(dark))
+	set(dwmwaUseImmersiveDarkModeOld, unsafe.Pointer(&dark), unsafe.Sizeof(dark))
+	caption := colorRef(0x0d1628)
+	text := colorRef(0xeef3ff)
+	border := colorRef(0x1e2c47)
+	set(dwmwaCaptionColor, unsafe.Pointer(&caption), unsafe.Sizeof(caption))
+	set(dwmwaTextColor, unsafe.Pointer(&text), unsafe.Sizeof(text))
+	set(dwmwaBorderColor, unsafe.Pointer(&border), unsafe.Sizeof(border))
+}
 
 // showErrorMessage shows a native Windows message box (the GUI build has
 // no console for the user to read errors from).

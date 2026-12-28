@@ -31,8 +31,8 @@ import (
 )
 
 const (
-	appVersion     = "1.3.4"
-	appVersionCode = 8
+	appVersion     = "1.4.0"
+	appVersionCode = 10
 	defaultPort    = 47821 // phone-facing TLS port (in the QR code)
 	dashboardPort  = 47823 // loopback-only dashboard port
 	discoveryPort  = 47822
@@ -75,6 +75,7 @@ type server struct {
 	lastSeen  int64
 	settings  appSettings
 	update    updateState
+	browse    phoneBrowseState
 	quitOnce  sync.Once
 	quitCh    chan struct{}
 }
@@ -172,11 +173,15 @@ func main() {
 	dashMux.HandleFunc("/v1/update/check", s.loopbackOnly(s.handleUpdateCheck))
 	dashMux.HandleFunc("/v1/update/apply", s.loopbackOnly(s.handleUpdateApply))
 	dashMux.HandleFunc("/v1/quit", s.loopbackOnly(s.handleQuit))
+	dashMux.HandleFunc("/v1/phone/list", s.loopbackOnly(s.handlePhoneList))
+	dashMux.HandleFunc("/v1/phone/download", s.loopbackOnly(s.handlePhoneDownload))
 
 	phoneMux := http.NewServeMux()
 	phoneMux.HandleFunc("/v1/hello", s.tokenOnly(s.handleHello))
 	phoneMux.HandleFunc("/v1/upload-state", s.tokenOnly(s.handleUploadState))
 	phoneMux.HandleFunc("/v1/upload", s.tokenOnly(s.handleUpload))
+	phoneMux.HandleFunc("/v1/phone/poll", s.tokenOnly(s.handlePhonePoll))
+	phoneMux.HandleFunc("/v1/phone/result", s.tokenOnly(s.handlePhoneResult))
 
 	go s.discoveryResponder()
 	go s.checkForUpdate() // non-blocking; dashboard shows the result
@@ -467,6 +472,7 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"lastPhone": lastPhone, "lastSeen": lastSeen, "now": now,
 		"phoneConnected": lastSeen > 0 && now-lastSeen < 25,
 		"update":         s.updateSnapshot(),
+		"phoneBrowse":    s.browseSnapshot(),
 		"transfers":      transfers, "files": files,
 	})
 }

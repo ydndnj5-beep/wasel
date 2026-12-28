@@ -30,6 +30,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -54,6 +55,8 @@ public class MainActivity extends Activity {
     private static final int REQ_SCAN = 10;
     private static final int REQ_PICK = 11;
     private static final int REQ_CAMERA = 12;
+    private static final int REQ_BROWSE_FOLDER = 13;
+    private static final int REQ_MEDIA_PERM = 14;
 
     private static final class Picked {
         Uri uri;
@@ -67,6 +70,7 @@ public class MainActivity extends Activity {
 
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final ExecutorService updateIo = Executors.newSingleThreadExecutor();
+    private final ExecutorService browseIo = Executors.newSingleThreadExecutor();
     private final Handler heartbeat = new Handler(Looper.getMainLooper());
     private final List<Picked> files = new ArrayList<>();
     private WaselClient client;
@@ -84,6 +88,8 @@ public class MainActivity extends Activity {
     private boolean updateBusy;
     private boolean pendingInstall;
     private boolean updateDownloaded;
+    private boolean browsePolling;
+    private boolean foreground;
 
     private LinearLayout deviceCard;
     private TextView statusBadge;
@@ -107,6 +113,10 @@ public class MainActivity extends Activity {
     private ProgressBar progressBar;
     private TextView progressText;
     private TextView resultText;
+    private Button refreshButton;
+    private Switch browseSwitch;
+    private TextView browseStatus;
+    private Button browseFolderButton;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -238,6 +248,13 @@ public class MainActivity extends Activity {
         deviceCard.addView(reconnectButton, Ui.matchWrap());
         Ui.margins(reconnectButton, this, 0, 10, 0, 0);
 
+        // Refresh: re-run discovery/reconnect right now and refresh
+        // status, without waiting for the automatic loop.
+        refreshButton = Ui.ghostButton(this, "⟳ تحديث الاتصال");
+        refreshButton.setOnClickListener(v -> refreshNow());
+        deviceCard.addView(refreshButton, Ui.matchWrap());
+        Ui.margins(refreshButton, this, 0, 10, 0, 0);
+
         // Files card
         LinearLayout filesCard = card(root, 16);
         filesCard.addView(Ui.text(this, "ملفاتك", 18, Ui.TEXT, true), Ui.matchWrap());
@@ -281,6 +298,42 @@ public class MainActivity extends Activity {
         sendButton.setOnClickListener(v -> sendAll());
         root.addView(sendButton, Ui.matchWrap());
         Ui.margins(sendButton, this, 0, 18, 0, 0);
+
+        // Phone browsing consent card (v1.4.0): OFF until the user
+        // enables it. Only the paired computer can browse, over the
+        // same pinned-TLS + token channel; turning this off revokes
+        // browsing immediately.
+        LinearLayout browseCard = card(root, 16);
+        browseCard.addView(Ui.text(this, "ملفات الموبايل من الكمبيوتر", 18, Ui.TEXT, true),
+                Ui.matchWrap());
+        TextView browseSub = Ui.text(this,
+                "لو فعّلت الاختيار ده، هتقدر من برنامج الكمبيوتر تشوف ملفات موبايلك "
+                        + "(صور وفيديو وصوت وتنزيلات ومستندات) وتختار اللي عايزه وتنزّله. "
+                        + "الكمبيوتر المقترن بس هو اللي يقدر يعمل كده، والنقل محلي ومشفّر. "
+                        + "اقفله في أي وقت والتصفح هيقف فورًا.",
+                13.5f, Ui.MUTED, false);
+        browseCard.addView(browseSub, Ui.matchWrap());
+        Ui.margins(browseSub, this, 0, 4, 0, 0);
+
+        browseSwitch = new Switch(this);
+        browseSwitch.setText("السماح للكمبيوتر بتصفح ملفاتي");
+        browseSwitch.setTextSize(16);
+        browseSwitch.setTextColor(Ui.TEXT);
+        browseSwitch.setChecked(browseEnabled());
+        browseSwitch.setMinHeight(Ui.dp(this, 52));
+        browseSwitch.setOnCheckedChangeListener((v, checked) -> onBrowseToggled(checked));
+        browseCard.addView(browseSwitch, Ui.matchWrap());
+        Ui.margins(browseSwitch, this, 0, 10, 0, 0);
+
+        browseFolderButton = Ui.ghostButton(this, "اختيار مجلد إضافي للتصفح (اختياري)");
+        browseFolderButton.setOnClickListener(v -> pickBrowseFolder());
+        browseCard.addView(browseFolderButton, Ui.matchWrap());
+        Ui.margins(browseFolderButton, this, 0, 8, 0, 0);
+
+        browseStatus = Ui.text(this, "", 13.5f, Ui.MUTED, false);
+        browseCard.addView(browseStatus, Ui.matchWrap());
+        Ui.margins(browseStatus, this, 0, 10, 0, 0);
+        refreshBrowseUi();
 
         // Updates card
         LinearLayout updateCard = card(root, 16);
@@ -355,6 +408,7 @@ public class MainActivity extends Activity {
         buildUi();
         refreshStatusUi();
         refreshFilesUi();
+        refreshBrowseUi();
     }
 
     private LinearLayout card(LinearLayout parent, int topMarginDp) {
@@ -566,6 +620,12 @@ public class MainActivity extends Activity {
             startScan();
         } else if (requestCode == REQ_CAMERA) {
             toast("محتاجين إذن الكاميرا عشان نمسح رمز QR بس — مش بنصور أي حاجة تانية.");
+        } else if (requestCode == REQ_MEDIA_PERM) {
+            refreshBrowseUi();
+            if (!PhoneFiles.hasMediaPermission(this) && browseEnabled()) {
+                toast("من غير إذن الملفات الكمبيوتر مش هيشوف الصور والفيديو. "
+                        + "تقدر تسمح بيه من إعدادات التطبيق في أي وقت.");
+            }
         }
     }
 
@@ -747,7 +807,19 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (resultCode != RESULT_OK || data == null) return;
-        if (requestCode == REQ_SCAN) {
+        if (requestCode == REQ_BROWSE_FOLDER) {
+            Uri tree = data.getData();
+            if (tree != null) {
+                try {
+                    getContentResolver().takePersistableUriPermission(tree,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Exception ignored) {
+                }
+                prefs().edit().putString("saf_tree_uri", tree.toString()).apply();
+                toast("تمام، المجلد ده بقى متاح للتصفح من الكمبيوتر");
+                refreshBrowseUi();
+            }
+        } else if (requestCode == REQ_SCAN) {
             String payload = data.getStringExtra(ScanActivity.EXTRA_PAYLOAD);
             if (payload != null) onScanned(payload);
         } else if (requestCode == REQ_PICK) {
@@ -893,6 +965,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        foreground = true;
+        startBrowsePolling();
         // Returning to the app: recognize the paired computer again
         // automatically, including rediscovery if its IP changed.
         reconnectAttempts = 0;
@@ -908,6 +982,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        foreground = false;
         heartbeat.removeCallbacks(heartbeatTick);
         super.onPause();
     }
@@ -926,6 +1001,7 @@ public class MainActivity extends Activity {
         }
         io.shutdownNow();
         updateIo.shutdownNow();
+        browseIo.shutdownNow();
         super.onDestroy();
     }
 
@@ -1072,6 +1148,167 @@ public class MainActivity extends Activity {
             setUpdateStatus("دوس «تثبيت» في شاشة أندرويد، والتطبيق هيتحدث ويرجع زي ما كان باتصاله بالكمبيوتر.", Ui.LIME);
         } catch (Exception e) {
             setUpdateStatus("تعذر فتح مثبّت أندرويد: " + e.getMessage(), Ui.DANGER);
+        }
+    }
+
+    // ------------------------------------------------- refresh + browsing
+
+    /** Refresh button: rediscover/reconnect now and refresh status. */
+    private void refreshNow() {
+        if (refreshButton != null) {
+            refreshButton.setEnabled(false);
+            refreshButton.setText("⟳ بنحدّث الاتصال…");
+        }
+        reconnectAttempts = 0;
+        lastDiscoveryAt = 0;
+        heartbeat.removeCallbacks(heartbeatTick);
+        heartbeat.post(heartbeatTick);
+        reconnect(true);
+        refreshStatusUi();
+        refreshFilesUi();
+        refreshBrowseUi();
+        new Handler(Looper.getMainLooper()).postDelayed(() -> {
+            if (refreshButton != null) {
+                refreshButton.setEnabled(true);
+                refreshButton.setText("⟳ تحديث الاتصال");
+            }
+            refreshStatusUi();
+        }, 2500);
+    }
+
+    private boolean browseEnabled() {
+        return prefs().getBoolean("browse_enabled", false);
+    }
+
+    private String safTreeUri() {
+        return prefs().getString("saf_tree_uri", null);
+    }
+
+    private void onBrowseToggled(boolean checked) {
+        prefs().edit().putBoolean("browse_enabled", checked).apply();
+        if (checked && !PhoneFiles.hasMediaPermission(this)) {
+            // Least-privilege runtime permission, asked only now that the
+            // user explicitly enabled browsing.
+            requestPermissions(PhoneFiles.neededPermissions(), REQ_MEDIA_PERM);
+        }
+        refreshBrowseUi();
+        toast(checked
+                ? "تمام، الكمبيوتر المقترن يقدر يتصفح ملفاتك دلوقتي"
+                : "اتقفل تصفح الملفات، الكمبيوتر مش هيشوف ملفاتك");
+    }
+
+    private void pickBrowseFolder() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        startActivityForResult(intent, REQ_BROWSE_FOLDER);
+    }
+
+    private void refreshBrowseUi() {
+        if (browseStatus == null) return;
+        if (!browseEnabled()) {
+            browseStatus.setText("التصفح مقفول. الكمبيوتر مش شايف أي ملفات على موبايلك.");
+            browseStatus.setTextColor(Ui.MUTED);
+        } else if (!PhoneFiles.hasMediaPermission(this) && safTreeUri() == null) {
+            browseStatus.setText("التصفح مفعّل، بس لسه محتاج إذن الوصول للملفات "
+                    + "أو اختيار مجلد عشان الكمبيوتر يشوف ملفاتك.");
+            browseStatus.setTextColor(Ui.AMBER);
+        } else {
+            browseStatus.setText("التصفح مفعّل — افتح قسم «ملفات الموبايل» في برنامج الكمبيوتر "
+                    + "واختار اللي عايز تنزّله.");
+            browseStatus.setTextColor(Ui.LIME);
+        }
+        if (browseSwitch != null && browseSwitch.isChecked() != browseEnabled()) {
+            browseSwitch.setChecked(browseEnabled());
+        }
+    }
+
+    private void setBrowseActivity(String text) {
+        runOnUiThread(() -> {
+            if (browseStatus != null) {
+                browseStatus.setText(text);
+                browseStatus.setTextColor(Ui.TEAL);
+            }
+        });
+    }
+
+    /**
+     * Polls the paired PC for browse/download commands while the app is
+     * in the foreground and connected. Consent is enforced here on the
+     * phone: with the toggle OFF every list/download is refused, even
+     * though the PC queued it.
+     */
+    private void startBrowsePolling() {
+        if (browsePolling) return;
+        browsePolling = true;
+        browseIo.execute(() -> {
+            while (foreground) {
+                try {
+                    if (pairing == null || !connected || sending) {
+                        Thread.sleep(2000);
+                        continue;
+                    }
+                    org.json.JSONObject cmd = client.pollCommand(pairing, browseEnabled());
+                    if (cmd == null) {
+                        Thread.sleep(1500);
+                        continue;
+                    }
+                    handleBrowseCommand(cmd);
+                } catch (Exception e) {
+                    try {
+                        Thread.sleep(3000);
+                    } catch (InterruptedException ie) {
+                        break;
+                    }
+                }
+            }
+            browsePolling = false;
+        });
+    }
+
+    private void handleBrowseCommand(org.json.JSONObject cmd) {
+        String id = cmd.optString("id");
+        String type = cmd.optString("type");
+        try {
+            if (!browseEnabled()) {
+                if ("list".equals(type)) {
+                    org.json.JSONObject res = new org.json.JSONObject();
+                    res.put("ok", false);
+                    res.put("error", "browse_disabled");
+                    res.put("path", cmd.optString("path", "root"));
+                    client.postBrowseResult(pairing, id, res);
+                }
+                return;
+            }
+            if ("list".equals(type)) {
+                setBrowseActivity("الكمبيوتر بيتصفح ملفاتك دلوقتي…");
+                org.json.JSONObject res;
+                try {
+                    res = PhoneFiles.list(this, cmd.optString("path", "root"), safTreeUri());
+                } catch (Exception e) {
+                    res = new org.json.JSONObject();
+                    res.put("ok", false);
+                    res.put("error", String.valueOf(e.getMessage()));
+                    res.put("path", cmd.optString("path", "root"));
+                }
+                client.postBrowseResult(pairing, id, res);
+                runOnUiThread(this::refreshBrowseUi);
+            } else if ("download".equals(type)) {
+                PhoneFiles.Opened opened = PhoneFiles.open(
+                        this, cmd.optString("fileId"), safTreeUri());
+                setBrowseActivity("الكمبيوتر بينزّل: " + opened.name);
+                String transferId = "pull-" + UUID.randomUUID().toString();
+                client.upload(pairing, transferId, opened.name, opened.size,
+                        () -> getContentResolver().openInputStream(opened.uri),
+                        (sent, size, speed) -> setBrowseActivity(
+                                "الكمبيوتر بينزّل: " + opened.name + " · "
+                                        + Ui.fmtSize(sent) + " / " + Ui.fmtSize(size)));
+                setBrowseActivity("وصل للكمبيوتر: " + opened.name);
+                runOnUiThread(() -> new Handler(Looper.getMainLooper())
+                        .postDelayed(this::refreshBrowseUi, 4000));
+            }
+        } catch (Exception e) {
+            setBrowseActivity("حصلت مشكلة أثناء تصفح/تنزيل ملف: " + e.getMessage());
         }
     }
 

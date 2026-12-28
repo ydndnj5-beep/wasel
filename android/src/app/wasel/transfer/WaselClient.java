@@ -452,6 +452,50 @@ public final class WaselClient {
         return o.optString("name", fileName);
     }
 
+    /** POSTs JSON to a token endpoint on the paired PC, returns parsed reply. */
+    public JSONObject postJson(Pairing p, String path, JSONObject body) throws Exception {
+        HttpURLConnection c = open(p, p.activeHost, path, "POST");
+        c.setDoOutput(true);
+        c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        byte[] data = body.toString().getBytes(StandardCharsets.UTF_8);
+        c.setFixedLengthStreamingMode(data.length);
+        try (OutputStream out = c.getOutputStream()) {
+            out.write(data);
+        } catch (IOException e) {
+            if (isFingerprintMismatch(e)) throw new FingerprintMismatchException();
+            throw e;
+        }
+        int code;
+        try {
+            code = c.getResponseCode();
+        } catch (IOException e) {
+            if (isFingerprintMismatch(e)) throw new FingerprintMismatchException();
+            throw e;
+        }
+        String text = readAll(code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream());
+        if (code != 200) throw new IOException("HTTP " + code + " " + text);
+        return new JSONObject(text);
+    }
+
+    /**
+     * Picks up the next browse/download command queued by the paired PC
+     * (or null). Also reports the user's browsing consent state so the
+     * PC UI can show the right message. Same pinned-TLS + token channel
+     * as everything else; no other device can queue commands.
+     */
+    public JSONObject pollCommand(Pairing p, boolean browseEnabled) throws Exception {
+        JSONObject body = new JSONObject();
+        body.put("browseEnabled", browseEnabled);
+        JSONObject reply = postJson(p, "/v1/phone/poll", body);
+        return reply.optJSONObject("command");
+    }
+
+    /** Posts a folder listing (or error) back for a list command. */
+    public void postBrowseResult(Pairing p, String commandId, JSONObject result) throws Exception {
+        result.put("id", commandId);
+        postJson(p, "/v1/phone/result", result);
+    }
+
     public interface InputStreamFactory {
         InputStream open() throws IOException;
     }

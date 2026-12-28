@@ -2,8 +2,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.wasel.transfer">
 
-    <!-- Local network transfer only. No location, no storage permission:
-         files come through the system picker (SAF). -->
+    <!-- Local network transfer only. No location. Media read permissions
+         are requested ONLY when the user enables «السماح للكمبيوتر
+         بتصفح ملفاتي» so the paired PC can list/download phone files;
+         sending still works through the system picker with no storage
+         permission. No MANAGE_EXTERNAL_STORAGE. -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />

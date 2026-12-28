@@ -92,6 +92,21 @@ Receiver behavior:
 - A `401` means the token was rotated on the PC; the phone shows a clear
   "scan the new QR" state instead of a generic disconnect.
 
+## Phone file browsing (v1.4.0)
+
+Consent-gated on the phone («السماح للكمبيوتر بتصفح ملفاتي», OFF by
+default, revocable instantly). The phone stays the client: the PC
+queues commands, the phone polls `POST /v1/phone/poll` (token +
+pinned TLS) reporting its consent state, answers list commands via
+`POST /v1/phone/result`, and streams chosen files through the normal
+resumable `POST /v1/upload`. Dashboard side (loopback only):
+`POST /v1/phone/list`, `POST /v1/phone/download`. Listings cover
+MediaStore photos/videos/audio/downloads/documents plus one optional
+SAF folder tree the user grants; entries carry opaque ids
+(`media:images:123`, `saf:<base64 docId>`), never filesystem paths,
+so traversal is impossible by construction. With consent OFF the
+phone refuses every command (`browse_disabled`).
+
 ## In-app updates (v1.1+)
 
 Both apps check a small JSON manifest at the embedded stable HTTPS URL
@@ -107,8 +122,8 @@ discarded before each check.
 ```json
 {
   "app": "wasel",
-  "version": "1.3.4",
-  "versionCode": 8,
+  "version": "1.4.0",
+  "versionCode": 10,
   "notes": "What is new, shown in both apps",
   "publishedAt": "2026-12-26T18:00:00Z",
   "windows": {"url": "https://…/Wasel-Windows.exe", "sha256": "<hex>", "size": 6538752},

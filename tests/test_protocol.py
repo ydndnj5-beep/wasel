@@ -218,7 +218,7 @@ def main():
         status, body = dash_req("/v1/status")
         st = json.loads(body)
         assert len(st["files"]) >= 4 and st["lastPhone"] == "هاتف تجريبي", st
-        assert st["version"] == "1.3.4" and st["phoneConnected"] is True, st
+        assert st["version"] == "1.4.0" and st["phoneConnected"] is True, st
         assert st["tls"] is True and st["fingerprint"] == fingerprint, st
         assert "manifestUrl" not in st["update"], st["update"]
         print(f"PASS dashboard status: {len(st['files'])} files, phone connected live over TLS, v{st['version']}")
@@ -326,11 +326,87 @@ def main():
         assert status == 200, status
         print("PASS QR rotation revokes old token + old fingerprint; new QR connects")
 
+        # --- phone file browsing (v1.4.0): consent-gated command queue
+        tok3, fp3 = payload3["token"], payload3["fp"]
+        # unauthenticated poll is refused
+        status, _ = phone_req("/v1/phone/poll", "wrong", fp3, "POST",
+                              data=json.dumps({"browseEnabled": True}).encode())
+        assert status == 401, status
+
+        def simulate_phone(enabled, entries=None):
+            """Poll once, answer a list command like the Android app."""
+            def run():
+                for _ in range(50):
+                    st_, bd = phone_req("/v1/phone/poll", tok3, fp3, "POST",
+                                        data=json.dumps({"browseEnabled": enabled}).encode())
+                    cmd = json.loads(bd).get("command")
+                    if cmd:
+                        if cmd["type"] == "list":
+                            res = ({"ok": True, "path": cmd["path"], "entries": entries or []}
+                                   if enabled else
+                                   {"ok": False, "error": "browse_disabled", "path": cmd["path"]})
+                            res["id"] = cmd["id"]
+                            phone_req("/v1/phone/result", tok3, fp3, "POST",
+                                      data=json.dumps(res).encode())
+                        return cmd
+                    time.sleep(0.1)
+                return None
+            t = threading.Thread(target=run, daemon=True)
+            t.start()
+            return t
+
+        # browsing OFF on the phone -> dashboard gets the disabled state
+        simulate_phone(False)
+        status, body = dash_req("/v1/phone/list", "POST",
+                                {"Content-Type": "application/json"},
+                                json.dumps({"path": "root"}).encode())
+        r = json.loads(body)
+        assert status == 200 and r["ok"] is False and r["state"] == "disabled", r
+        print("PASS phone browsing refused while consent toggle is OFF")
+
+        # browsing ON -> listing comes back with opaque ids
+        entries = [
+            {"id": "media:images", "name": "الصور", "isDir": True, "size": 0, "at": 0, "kind": "folder"},
+            {"id": "media:downloads:42", "name": "تقرير.pdf", "isDir": False,
+             "size": 1234, "at": 1700000000, "kind": "doc"},
+        ]
+        simulate_phone(True, entries)
+        status, body = dash_req("/v1/phone/list", "POST",
+                                {"Content-Type": "application/json"},
+                                json.dumps({"path": "root"}).encode())
+        r = json.loads(body)
+        assert r["ok"] is True and len(r["entries"]) == 2, r
+        assert r["entries"][1]["id"] == "media:downloads:42", r
+        print("PASS phone folder listing over pinned TLS with opaque ids")
+
+        # download selected: PC queues, phone streams via resumable upload
+        pull_content = os.urandom(300_000)
+        for expect_name in ("تقرير.pdf", "تقرير (1).pdf"):
+            status, body = dash_req("/v1/phone/download", "POST",
+                                    {"Content-Type": "application/json"},
+                                    json.dumps({"items": [{"id": "media:downloads:42",
+                                                           "name": "تقرير.pdf",
+                                                           "size": len(pull_content)}]}).encode())
+            assert json.loads(body)["queued"] == 1, body
+            status, body = phone_req("/v1/phone/poll", tok3, fp3, "POST",
+                                     data=json.dumps({"browseEnabled": True}).encode())
+            cmd = json.loads(body)["command"]
+            assert cmd["type"] == "download" and cmd["fileId"] == "media:downloads:42", cmd
+            status, body = upload(tok3, fp3, "pull-" + str(uuid.uuid4()),
+                                  "../../تقرير.pdf", pull_content)
+            assert status == 200 and json.loads(body)["name"] == expect_name, body
+            saved = open(os.path.join(folder, expect_name), "rb").read()
+            assert hashlib.sha256(saved).digest() == hashlib.sha256(pull_content).digest()
+        print("PASS pull download: hash identical, traversal neutralized, duplicates numbered")
+
+
         # --- calm UI + quit control (v1.3.4 user feedback)
         status, body = dash_req("/")
         html = body.decode("utf-8")
         assert status == 200 and "إغلاق البرنامج" in html, "quit control missing"
         assert "infinite" not in html, "looping/pulsing animation still in dashboard"
+        assert "ملفات الموبايل" in html and "تنزيل المحدد" in html, "phone files section missing"
+        assert "⟳ تحديث" in html and "F5" in html, "refresh button/shortcut missing"
         print("PASS dashboard calm (no looping animation) with quit control")
 
         status, _ = dash_req("/v1/quit", "POST", {}, b"")

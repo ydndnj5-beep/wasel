@@ -109,6 +109,23 @@ const dashboardHTML = `<!doctype html>
   .conn-banner.on .bigdot{background:var(--lime);box-shadow:0 0 0 5px #a3e63522}
   .pill.live-on{border-color:var(--lime);color:var(--text)}
   @media(prefers-reduced-motion:reduce){.conn-banner.show{animation:none}}
+  .phone-tools{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:14px 0}
+  .phone-tools input{flex:1 1 220px;min-height:48px;border-radius:var(--radius-control);
+    border:1px solid var(--line);background:#0a1322;color:var(--text);
+    padding:11px 16px;font:inherit}
+  .crumbs{display:flex;gap:8px;flex-wrap:wrap;align-items:center;color:var(--muted);font-size:14px}
+  .crumbs button{min-height:40px;padding:6px 14px}
+  .phone-list{display:grid;gap:2px;max-height:520px;overflow:auto}
+  .phone-item{display:flex;align-items:center;gap:12px;padding:11px 12px;border-radius:14px;
+    border:1px solid transparent}
+  .phone-item:hover{background:#0a1322;border-color:var(--line)}
+  .phone-item .ic{flex:0 0 auto;width:40px;height:40px;border-radius:12px;display:grid;
+    place-items:center;background:#0a1322;border:1px solid var(--line);font-size:19px}
+  .phone-item .nm{font-weight:700;overflow-wrap:anywhere;min-width:0}
+  .phone-item .mt{color:var(--muted);font-size:12.5px}
+  .phone-item input[type=checkbox]{width:22px;height:22px;accent-color:var(--teal);flex:0 0 auto}
+  .phone-item .grow{flex:1;min-width:0;text-align:start}
+  .phone-state{color:var(--muted);line-height:2;padding:18px 6px;text-align:center}
   @media(max-width:900px){
     .grid{grid-template-columns:1fr}
     .pills{margin-inline-start:0;width:100%}
@@ -134,6 +151,7 @@ const dashboardHTML = `<!doctype html>
       <div class="pill localpill">نقل محلي 100% · بدون إنترنت · مش بيسحب من الباقة</div>
       <div class="pill lockpill"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" aria-hidden="true"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>اتصال مشفّر TLS</div>
       <div class="pill" role="status" aria-live="polite"><span class="dotlive" id="liveDot"></span><span id="liveText">بانتظار الموبايل</span></div>
+      <button id="refreshBtn" onclick="refreshAll()" title="تحديث الاتصال والقوائم (F5)">⟳ تحديث</button>
     </div>
   </header>
 
@@ -169,6 +187,22 @@ const dashboardHTML = `<!doctype html>
       </div>
     </section>
   </div>
+
+  <section class="card" style="margin-top:20px">
+    <h2>ملفات الموبايل</h2>
+    <p class="sub">شوف ملفات موبايلك من هنا واختار اللي عايزه ونزّله على الكمبيوتر. لازم تفعّل «السماح للكمبيوتر بتصفح ملفاتي» من تطبيق الموبايل الأول — وتقدر تقفله في أي وقت.</p>
+    <div class="crumbs" id="phoneCrumbs"></div>
+    <div class="phone-tools">
+      <input id="phoneSearch" type="search" placeholder="ابحث في المجلد ده…" oninput="renderPhoneList()">
+      <button onclick="loadPhone(phonePath)">⟳ تحديث القائمة</button>
+      <button class="primary" id="phoneDownloadBtn" onclick="downloadSelected()" disabled>تنزيل المحدد</button>
+    </div>
+    <div id="phoneState" class="phone-state">دوس «تصفح ملفات الموبايل» عشان تشوف ملفاتك هنا.</div>
+    <div class="rowbtns" id="phoneStartRow">
+      <button class="primary" onclick="loadPhone('root')">تصفح ملفات الموبايل</button>
+    </div>
+    <div class="phone-list" id="phoneList"></div>
+  </section>
 
   <section class="card" style="margin-top:20px">
     <h2>التحديثات</h2>
@@ -263,6 +297,86 @@ async function tick(){
     ).join(''):'<div class="empty">المجلد فاضي لحد دلوقتي.</div>';
   }catch(e){}
 }
+let phonePath='root',phoneEntries=[],phoneLoaded=false,phoneBusy=false;
+const phoneSel=new Map();
+const kindIcon={folder:'📁',image:'🖼️',video:'🎬',audio:'🎵',doc:'📄',file:'📦'};
+const crumbNames={'root':'ملفات الموبايل','media:images':'الصور','media:video':'الفيديو','media:audio':'الصوت','media:downloads':'التنزيلات','media:docs':'المستندات'};
+let phoneStack=[];
+function renderCrumbs(){
+  let html='<button onclick="goPhone(\'root\',true)">ملفات الموبايل</button>';
+  phoneStack.forEach((c,i)=>{html+='<span>‹</span><button onclick="goCrumb('+i+')">'+esc(c.name)+'</button>'});
+  $('phoneCrumbs').innerHTML=phoneLoaded?html:'';
+}
+function goCrumb(i){const c=phoneStack[i];phoneStack=phoneStack.slice(0,i);loadPhone(c.path)}
+function goPhone(path,reset){if(reset)phoneStack=[];loadPhone(path)}
+async function loadPhone(path){
+  if(phoneBusy)return;phoneBusy=true;
+  $('phoneState').textContent='بنجيب ملفات الموبايل…';
+  try{
+    const r=await (await fetch('/v1/phone/list',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({path})})).json();
+    if(!r.ok){
+      phoneEntries=[];phoneLoaded=false;
+      $('phoneState').textContent=r.error||'تعذر تصفح ملفات الموبايل.';
+      $('phoneStartRow').style.display='';
+    }else{
+      phonePath=r.path||path;phoneEntries=r.entries||[];phoneLoaded=true;
+      $('phoneState').textContent=phoneEntries.length?'':'المجلد ده فاضي.';
+      $('phoneStartRow').style.display='none';
+    }
+  }catch(e){$('phoneState').textContent='تعذر الاتصال بالموبايل. جرّب «تحديث» فوق.'}
+  phoneBusy=false;renderCrumbs();renderPhoneList();updateDownloadBtn();
+}
+function openPhoneDir(id,name){phoneStack.push({path:id,name});loadPhone(id)}
+function toggleSel(id,name,size,checked){
+  if(checked)phoneSel.set(id,{id,name,size});else phoneSel.delete(id);
+  updateDownloadBtn();
+}
+function updateDownloadBtn(){
+  const b=$('phoneDownloadBtn');
+  b.disabled=phoneSel.size===0;
+  b.textContent=phoneSel.size?('تنزيل المحدد ('+phoneSel.size+')'):'تنزيل المحدد';
+}
+function renderPhoneList(){
+  const q=($('phoneSearch').value||'').trim();
+  const list=phoneEntries.filter(e=>!q||e.name.includes(q));
+  $('phoneList').innerHTML=list.map(e=>{
+    const meta=e.isDir?'مجلد':(fmt(e.size)+(e.at?' · '+new Date(e.at*1000).toLocaleDateString('ar-EG'):''));
+    const check=e.isDir?'':'<input type="checkbox" '+(phoneSel.has(e.id)?'checked':'')
+      +' onchange="toggleSel(this.dataset.id,this.dataset.name,+this.dataset.size,this.checked)"'
+      +' data-id="'+esc(e.id)+'" data-name="'+esc(e.name)+'" data-size="'+e.size+'" aria-label="اختيار '+esc(e.name)+'">';
+    const nameBtn=e.isDir
+      ?'<button class="grow" style="border:0;background:none;padding:0;min-height:40px" onclick="openPhoneDir(this.dataset.id,this.dataset.name)" data-id="'+esc(e.id)+'" data-name="'+esc(e.name)+'"><span class="nm">'+esc(e.name)+'</span><div class="mt">'+meta+'</div></button>'
+      :'<div class="grow"><span class="nm">'+esc(e.name)+'</span><div class="mt">'+meta+'</div></div>';
+    return '<div class="phone-item">'+check+'<span class="ic" aria-hidden="true">'+(kindIcon[e.kind]||kindIcon.file)+'</span>'+nameBtn+'</div>';
+  }).join('')+(phoneLoaded&&!list.length?'<div class="phone-state">مفيش ملفات مطابقة هنا.</div>':'');
+}
+async function downloadSelected(){
+  if(!phoneSel.size)return;
+  const items=[...phoneSel.values()];
+  $('phoneDownloadBtn').disabled=true;
+  $('phoneDownloadBtn').textContent='بنطلب التنزيل من الموبايل…';
+  try{
+    const r=await (await fetch('/v1/phone/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items})})).json();
+    if(r.ok){
+      phoneSel.clear();renderPhoneList();
+      $('phoneState').textContent='بدأ تنزيل '+r.queued+' ملف — هتشوف التقدم في «النقل الآن» فوق، والملفات هتوصل لمجلد الاستقبال.';
+    }else $('phoneState').textContent='تعذر طلب التنزيل. جرّب تاني.';
+  }catch(e){$('phoneState').textContent='تعذر طلب التنزيل. جرّب تاني.'}
+  updateDownloadBtn();tick();
+}
+async function refreshAll(){
+  const b=$('refreshBtn');
+  b.disabled=true;const old=b.textContent;b.textContent='⟳ بنحدّث…';
+  window._wasFresh=undefined;
+  await tick();
+  if(phoneLoaded)await loadPhone(phonePath);
+  b.disabled=false;b.textContent=old;
+}
+document.addEventListener('keydown',e=>{
+  if(e.key==='F5'||((e.ctrlKey||e.metaKey)&&(e.key==='r'||e.key==='R'))){
+    e.preventDefault();refreshAll();
+  }
+});
 tick();setInterval(tick,800);
 </script>
 </body>
