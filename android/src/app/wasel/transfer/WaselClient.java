@@ -1,0 +1,400 @@
+package app.wasel.transfer;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
+import java.util.Locale;
+
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+import java.net.DatagramSocket;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Wasel Protocol client. Pure local-network: pairing payload comes from
+ * the QR code on the PC screen, discovery is UDP broadcast, and file data
+ * is a raw stream over TLS to the PC. The QR code carries the PC
+ * certificate's SHA-256 fingerprint; this client pins it in the TLS
+ * handshake, so the pairing token and file bytes are only ever sent to
+ * the exact PC whose screen was scanned. No cloud endpoint exists here.
+ */
+public final class WaselClient {
+
+    public static final int DISCOVERY_PORT = 47822;
+    private static final String DISCOVER_MAGIC = "WASEL_DISCOVER_V1";
+
+    public static final class Pairing {
+        public String name;
+        public int port;
+        public List<String> hosts = new ArrayList<>();
+        public String token;
+        /** SHA-256 fingerprint (hex) of the PC's TLS certificate, from QR. */
+        public String fingerprint;
+        /** Host that last answered hello(); tried first next time. */
+        public String activeHost;
+
+        public boolean hasFingerprint() {
+            return fingerprint != null && fingerprint.matches("[0-9a-f]{64}");
+        }
+
+        public JSONObject toJson() throws Exception {
+            JSONObject o = new JSONObject();
+            o.put("v", 2);
+            o.put("app", "wasel");
+            o.put("name", name);
+            o.put("port", port);
+            o.put("hosts", new JSONArray(hosts));
+            o.put("token", token);
+            if (fingerprint != null) o.put("fp", fingerprint);
+            o.put("tls", true);
+            if (activeHost != null) o.put("activeHost", activeHost);
+            return o;
+        }
+
+        public static Pairing fromJson(String text) throws Exception {
+            JSONObject o = new JSONObject(text.trim());
+            int v = o.optInt("v");
+            // v1 = pre-TLS pairing (no fingerprint): parsed so the UI can
+            // guide one fresh QR scan instead of failing obscurely.
+            if (!"wasel".equals(o.optString("app")) || (v != 1 && v != 2)) {
+                throw new IllegalArgumentException("not a wasel payload");
+            }
+            Pairing p = new Pairing();
+            p.name = o.optString("name", "الكمبيوتر");
+            p.port = o.getInt("port");
+            p.token = o.getString("token");
+            p.fingerprint = normalizeFingerprint(o.optString("fp", null));
+            if (v == 2 && !p.hasFingerprint()) {
+                throw new IllegalArgumentException("payload missing fingerprint");
+            }
+            JSONArray hosts = o.getJSONArray("hosts");
+            for (int i = 0; i < hosts.length(); i++) p.hosts.add(hosts.getString(i));
+            p.activeHost = o.optString("activeHost", null);
+            if (p.hosts.isEmpty() || p.token.isEmpty()) {
+                throw new IllegalArgumentException("incomplete payload");
+            }
+            return p;
+        }
+
+        static String normalizeFingerprint(String fp) {
+            if (fp == null) return null;
+            String cleaned = fp.replace(":", "").replace(" ", "").trim().toLowerCase(Locale.US);
+            return cleaned.isEmpty() ? null : cleaned;
+        }
+
+        List<String> orderedHosts() {
+            List<String> out = new ArrayList<>();
+            if (activeHost != null && hosts.contains(activeHost)) out.add(activeHost);
+            for (String h : hosts) if (!out.contains(h)) out.add(h);
+            return out;
+        }
+    }
+
+    public interface Progress {
+        void onProgress(long sentBytes, long totalBytes, long speedBps);
+    }
+
+    private final String deviceName;
+
+    public WaselClient(String deviceName) {
+        this.deviceName = deviceName;
+    }
+
+    /** Thrown when the PC presents a certificate that is not the pinned one. */
+    public static final class FingerprintMismatchException extends IOException {
+        FingerprintMismatchException() {
+            super("بصمة شهادة الكمبيوتر مش مطابقة للبصمة اللي مسحناها من QR. "
+                    + "ممكن يكون رمز الاتصال اتجدد على الكمبيوتر، أو في جهاز تاني بيحاول ينتحل صفته. "
+                    + "ما بعتنا أي حاجة — امسح رمز QR اللي على شاشة كمبيوترك من جديد.");
+        }
+    }
+
+    private SSLSocketFactory pinnedFactory(String fingerprint) throws IOException {
+        try {
+            TrustManager[] trustManagers = {new X509TrustManager() {
+                @Override
+                public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                    throw new CertificateException("WASEL_FP_MISMATCH");
+                }
+
+                @Override
+                public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                    // Runs during the handshake, before any HTTP bytes (and
+                    // therefore before the token or file data) are sent.
+                    if (chain == null || chain.length == 0) {
+                        throw new CertificateException("WASEL_FP_MISMATCH");
+                    }
+                    chain[0].checkValidity();
+                    String presented = sha256Hex(chain[0].getEncoded());
+                    boolean match = MessageDigest.isEqual(
+                            presented.getBytes(StandardCharsets.UTF_8),
+                            fingerprint.getBytes(StandardCharsets.UTF_8));
+                    if (!match) throw new CertificateException("WASEL_FP_MISMATCH");
+                }
+
+                @Override
+                public X509Certificate[] getAcceptedIssuers() {
+                    return new X509Certificate[0];
+                }
+            }};
+            SSLContext context = SSLContext.getInstance("TLS");
+            context.init(null, trustManagers, new SecureRandom());
+            return context.getSocketFactory();
+        } catch (Exception e) {
+            throw new IOException("تعذر تجهيز الاتصال المشفّر: " + e.getMessage());
+        }
+    }
+
+    private static String sha256Hex(byte[] data) throws CertificateException {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(data);
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) sb.append(String.format(Locale.US, "%02x", b));
+            return sb.toString();
+        } catch (Exception e) {
+            throw new CertificateException("WASEL_FP_MISMATCH");
+        }
+    }
+
+    static boolean isFingerprintMismatch(Throwable t) {
+        while (t != null) {
+            if (t instanceof FingerprintMismatchException) return true;
+            String msg = t.getMessage();
+            if (msg != null && msg.contains("WASEL_FP_MISMATCH")) return true;
+            t = t.getCause();
+        }
+        return false;
+    }
+
+    private HttpURLConnection open(Pairing p, String host, String path, String method) throws IOException {
+        if (!p.hasFingerprint()) {
+            throw new IOException("WASEL_NEEDS_RESCAN");
+        }
+        URL url = new URL("https://" + host + ":" + p.port + path);
+        HttpsURLConnection c = (HttpsURLConnection) url.openConnection();
+        c.setSSLSocketFactory(pinnedFactory(p.fingerprint));
+        // Identity is the pinned fingerprint verified above, not a DNS
+        // name — the PC is reached by LAN IP, so hostname checks add
+        // nothing once the fingerprint matches.
+        c.setHostnameVerifier((hostname, session) -> true);
+        c.setRequestMethod(method);
+        c.setConnectTimeout(4000);
+        c.setReadTimeout(30000);
+        c.setRequestProperty("Authorization", "Bearer " + p.token);
+        c.setRequestProperty("X-Device-Name", URLEncoder.encode(deviceName, "UTF-8"));
+        return c;
+    }
+
+    /**
+     * Verifies the pairing against each candidate host over pinned TLS.
+     * Returns the working host, "unauthorized" (token rotated),
+     * "fingerprint-mismatch" (PC identity changed / impersonation attempt),
+     * "needs-rescan" (pre-TLS pairing without a fingerprint), or null.
+     */
+    public String hello(Pairing p) {
+        if (!p.hasFingerprint()) return "needs-rescan";
+        for (String host : p.orderedHosts()) {
+            try {
+                HttpURLConnection c = open(p, host, "/v1/hello", "POST");
+                c.setDoOutput(true);
+                c.setFixedLengthStreamingMode(0);
+                c.getOutputStream().close();
+                int code = c.getResponseCode();
+                if (code == 200) {
+                    p.activeHost = host;
+                    return host;
+                }
+                if (code == 401) return "unauthorized";
+            } catch (IOException e) {
+                if (isFingerprintMismatch(e)) return "fingerprint-mismatch";
+                // try next host
+            }
+        }
+        return null;
+    }
+
+    /**
+     * UDP broadcast discovery fallback. Returns found PCs (address only —
+     * never a token or fingerprint; trust comes from the QR code alone, so
+     * discovery can only update where a paired PC lives, not who it is).
+     */
+    public List<Pairing> discover(int timeoutMs) {
+        List<Pairing> found = new ArrayList<>();
+        DatagramSocket socket = null;
+        try {
+            socket = new DatagramSocket();
+            socket.setBroadcast(true);
+            socket.setSoTimeout(400);
+            byte[] data = DISCOVER_MAGIC.getBytes(StandardCharsets.UTF_8);
+            List<InetAddress> targets = new ArrayList<>();
+            targets.add(InetAddress.getByName("255.255.255.255"));
+            // Hotspot subnet broadcast (phone is gateway 192.168.43.1).
+            targets.add(InetAddress.getByName("192.168.43.255"));
+            for (InetAddress t : targets) {
+                try {
+                    socket.send(new DatagramPacket(data, data.length, t, DISCOVERY_PORT));
+                } catch (IOException ignored) {
+                }
+            }
+            long deadline = System.currentTimeMillis() + timeoutMs;
+            byte[] buf = new byte[2048];
+            while (System.currentTimeMillis() < deadline) {
+                DatagramPacket packet = new DatagramPacket(buf, buf.length);
+                try {
+                    socket.receive(packet);
+                } catch (IOException e) {
+                    continue;
+                }
+                try {
+                    JSONObject o = new JSONObject(new String(packet.getData(), 0, packet.getLength(), StandardCharsets.UTF_8));
+                    if (!"wasel".equals(o.optString("app"))) continue;
+                    Pairing p = new Pairing();
+                    p.name = o.optString("name", "الكمبيوتر");
+                    p.port = o.optInt("port", 47821);
+                    JSONArray hosts = o.optJSONArray("hosts");
+                    if (hosts != null) {
+                        for (int i = 0; i < hosts.length(); i++) p.hosts.add(hosts.getString(i));
+                    }
+                    String from = packet.getAddress().getHostAddress();
+                    if (!p.hosts.contains(from)) p.hosts.add(0, from);
+                    p.activeHost = from;
+                    boolean dup = false;
+                    for (Pairing q : found) if (q.name.equals(p.name) && q.port == p.port) dup = true;
+                    if (!dup) found.add(p);
+                } catch (Exception ignored) {
+                }
+            }
+        } catch (IOException ignored) {
+        } finally {
+            if (socket != null) socket.close();
+        }
+        return found;
+    }
+
+    public long uploadState(Pairing p, String transferId) throws Exception {
+        HttpURLConnection c = open(p, p.activeHost,
+                "/v1/upload-state?transferId=" + URLEncoder.encode(transferId, "UTF-8"), "GET");
+        int code;
+        try {
+            code = c.getResponseCode();
+        } catch (IOException e) {
+            if (isFingerprintMismatch(e)) throw new FingerprintMismatchException();
+            throw e;
+        }
+        if (code != 200) throw new IOException("upload-state HTTP " + code);
+        JSONObject o = new JSONObject(readAll(c.getInputStream()));
+        return o.optLong("received", 0);
+    }
+
+    /**
+     * Streams one file, resuming from whatever the PC already has.
+     * Returns the final name on the PC.
+     */
+    public String upload(Pairing p, String transferId, String fileName, long size,
+                         InputStreamFactory streams, Progress progress) throws Exception {
+        long offset = 0;
+        try {
+            offset = uploadState(p, transferId);
+            if (offset > size) offset = 0;
+        } catch (FingerprintMismatchException e) {
+            throw e; // never fall through to sending bytes to an unpinned PC
+        } catch (Exception ignored) {
+            offset = 0;
+        }
+
+        HttpURLConnection c = open(p, p.activeHost, "/v1/upload", "POST");
+        c.setDoOutput(true);
+        c.setReadTimeout(60000);
+        c.setRequestProperty("Content-Type", "application/octet-stream");
+        c.setRequestProperty("X-Transfer-Id", transferId);
+        c.setRequestProperty("X-File-Name", URLEncoder.encode(fileName, "UTF-8"));
+        c.setRequestProperty("X-File-Size", String.valueOf(size));
+        c.setRequestProperty("X-Offset", String.valueOf(offset));
+        c.setFixedLengthStreamingMode(size - offset);
+
+        long sent = offset;
+        long windowStart = System.nanoTime();
+        long windowBytes = sent;
+        long speed = 0;
+        try (InputStream in = streams.open(); OutputStream out = c.getOutputStream()) {
+            skipFully(in, offset);
+            byte[] buf = new byte[128 * 1024];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+                sent += n;
+                long now = System.nanoTime();
+                double elapsed = (now - windowStart) / 1e9;
+                if (elapsed >= 0.4) {
+                    speed = (long) ((sent - windowBytes) / elapsed);
+                    windowStart = now;
+                    windowBytes = sent;
+                }
+                if (progress != null) progress.onProgress(sent, size, speed);
+            }
+            out.flush();
+        } catch (IOException e) {
+            if (isFingerprintMismatch(e)) throw new FingerprintMismatchException();
+            throw e;
+        }
+        int code;
+        try {
+            code = c.getResponseCode();
+        } catch (IOException e) {
+            if (isFingerprintMismatch(e)) throw new FingerprintMismatchException();
+            throw e;
+        }
+        String body = readAll(code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream());
+        if (code != 200) {
+            throw new IOException("HTTP " + code + " " + body);
+        }
+        JSONObject o = new JSONObject(body);
+        return o.optString("name", fileName);
+    }
+
+    public interface InputStreamFactory {
+        InputStream open() throws IOException;
+    }
+
+    private static void skipFully(InputStream in, long bytes) throws IOException {
+        long remaining = bytes;
+        while (remaining > 0) {
+            long skipped = in.skip(remaining);
+            if (skipped <= 0) {
+                if (in.read() == -1) throw new IOException("unexpected EOF while resuming");
+                skipped = 1;
+            }
+            remaining -= skipped;
+        }
+    }
+
+    private static String readAll(InputStream in) {
+        if (in == null) return "";
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line);
+        } catch (IOException ignored) {
+        }
+        return sb.toString();
+    }
+}

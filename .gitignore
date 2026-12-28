@@ -1,0 +1,7 @@
+.toolchains/
+build/
+android/build-work/
+*.keystore
+*.exe
+*.apk
+__pycache__/

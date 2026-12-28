@@ -1,0 +1,977 @@
+package app.wasel.transfer;
+
+import android.Manifest;
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.provider.OpenableColumns;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/**
+ * Wasel — واصل. The whole product in one screen:
+ * scan QR once → choose files → tap إرسال → files land on the PC.
+ * Everything after the one-time scan is automatic (reconnect, discovery
+ * fallback, resume after interruption).
+ */
+public class MainActivity extends Activity {
+
+    private static final int REQ_SCAN = 10;
+    private static final int REQ_PICK = 11;
+    private static final int REQ_CAMERA = 12;
+
+    private static final class Picked {
+        Uri uri;
+        String name;
+        long size;
+        final String transferId = UUID.randomUUID().toString();
+        String state = "waiting"; // waiting | sending | done | failed
+        long sent;
+        String error;
+    }
+
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService updateIo = Executors.newSingleThreadExecutor();
+    private final Handler heartbeat = new Handler(Looper.getMainLooper());
+    private final List<Picked> files = new ArrayList<>();
+    private WaselClient client;
+    private WaselClient.Pairing pairing;
+    private boolean connected;
+    private boolean sending;
+    private boolean authFailed;
+    private boolean fingerprintFailed;
+    private boolean heartbeatInFlight;
+    private long lastDiscoveryAt;
+    private long lastHelloOkAt;
+    private UpdateManager.Manifest pendingUpdate;
+    private boolean updateBusy;
+    private boolean pendingInstall;
+    private boolean updateDownloaded;
+
+    private LinearLayout deviceCard;
+    private TextView statusBadge;
+    private TextView statusTitle;
+    private TextView statusSub;
+    private View statusDot;
+    private Button scanButton;
+    private Button discoverButton;
+    private Button forgetButton;
+    private Button reconnectButton;
+    private TextView updateStatus;
+    private TextView updateNotes;
+    private ProgressBar updateProgressBar;
+    private TextView updateProgressText;
+    private Button updateButton;
+    private LinearLayout fileListBox;
+    private TextView filesHint;
+    private Button pickButton;
+    private Button sendButton;
+    private LinearLayout progressBox;
+    private ProgressBar progressBar;
+    private TextView progressText;
+    private TextView resultText;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        client = new WaselClient(Build.MODEL != null ? Build.MODEL : "Android");
+        pairing = loadPairing();
+        buildUi();
+        refreshStatusUi();
+        refreshFilesUi();
+        if (pairing != null) reconnect(false);
+        checkForUpdate(false);
+    }
+
+    // ------------------------------------------------------------------ UI
+
+    private void buildUi() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackground(Ui.background(this));
+        scroll.setFillViewport(true);
+
+        LinearLayout root = Ui.column(this);
+        root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        int sidePad = Ui.isWide(this) ? 32 : (Ui.isNarrow(this) ? 14 : 20);
+        root.setPadding(Ui.dp(this, sidePad), Ui.dp(this, 26),
+                Ui.dp(this, sidePad), Ui.dp(this, 30));
+        // Cap the column at 680dp and center it: tablets, foldables and
+        // landscape phones get a readable column instead of stretched cards.
+        FrameLayout centerWrap = new FrameLayout(this);
+        int contentWidth = Math.min(Ui.widthDp(this), Ui.MAX_CONTENT_DP);
+        FrameLayout.LayoutParams rootLp = new FrameLayout.LayoutParams(
+                Ui.dp(this, contentWidth), ViewGroup.LayoutParams.WRAP_CONTENT);
+        rootLp.gravity = Gravity.CENTER_HORIZONTAL;
+        centerWrap.addView(root, rootLp);
+        scroll.addView(centerWrap, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Header: logo + wordmark
+        LinearLayout header = Ui.row(this);
+        TextView logo = Ui.text(this, "و", 30, Ui.ON_GRADIENT, true);
+        Ui.floatView(logo);
+        logo.setGravity(Gravity.CENTER);
+        logo.setBackground(Ui.signalGradient(this, 18));
+        header.addView(logo, new LinearLayout.LayoutParams(Ui.dp(this, 58), Ui.dp(this, 58)));
+
+        LinearLayout titles = Ui.column(this);
+        TextView title = Ui.text(this, "واصل.", 32, Ui.TEXT, true);
+        TextView tag = Ui.text(this, "ملفاتك توصل للكمبيوتر… من غير ما تسحب من الباقة", 14, Ui.MUTED, false);
+        titles.addView(title);
+        titles.addView(tag);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tp.setMarginStart(Ui.dp(this, 14));
+        header.addView(titles, tp);
+        root.addView(header, Ui.matchWrap());
+
+        // Device card
+        deviceCard = card(root, 22);
+        LinearLayout statusRow = Ui.row(this);
+        statusDot = new View(this);
+        statusDot.setBackground(Ui.rounded(Color.parseColor("#64748B"), 99, this));
+        statusRow.addView(statusDot, new LinearLayout.LayoutParams(Ui.dp(this, 12), Ui.dp(this, 12)));
+        LinearLayout statusTexts = Ui.column(this);
+        statusTitle = Ui.text(this, "", 18, Ui.TEXT, true);
+        statusSub = Ui.text(this, "", 13.5f, Ui.MUTED, false);
+        statusTexts.addView(statusTitle);
+        statusTexts.addView(statusSub);
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sp.setMarginStart(Ui.dp(this, 10));
+        statusRow.addView(statusTexts, sp);
+        deviceCard.addView(statusRow, Ui.matchWrap());
+
+        // Unmistakable connection badge: green "connected now" pill with
+        // the encryption state, amber/red when not connected.
+        statusBadge = Ui.text(this, "", 14, Ui.MUTED, true);
+        statusBadge.setGravity(Gravity.CENTER);
+        statusBadge.setPadding(Ui.dp(this, 16), Ui.dp(this, 9),
+                Ui.dp(this, 16), Ui.dp(this, 9));
+        statusBadge.setMinHeight(Ui.dp(this, 44));
+        deviceCard.addView(statusBadge, Ui.matchWrap());
+        Ui.margins(statusBadge, this, 0, 14, 0, 0);
+
+        scanButton = Ui.primaryButton(this, "امسح رمز QR من الكمبيوتر");
+        scanButton.setOnClickListener(v -> startScan());
+        deviceCard.addView(scanButton, Ui.matchWrap());
+        Ui.margins(scanButton, this, 0, 16, 0, 0);
+
+        LinearLayout secondaryRow = Ui.isNarrow(this) ? Ui.column(this) : Ui.row(this);
+        discoverButton = Ui.ghostButton(this, "اكتشاف تلقائي");
+        discoverButton.setOnClickListener(v -> discover());
+        forgetButton = Ui.ghostButton(this, "نسيان الكمبيوتر");
+        forgetButton.setOnClickListener(v -> forgetPairing());
+        if (Ui.isNarrow(this)) {
+            secondaryRow.addView(discoverButton, Ui.matchWrap());
+            secondaryRow.addView(forgetButton, Ui.matchWrap());
+            Ui.margins(forgetButton, this, 0, 10, 0, 0);
+        } else {
+            secondaryRow.addView(discoverButton,
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            LinearLayout.LayoutParams half2 = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            half2.setMarginStart(Ui.dp(this, 10));
+            secondaryRow.addView(forgetButton, half2);
+        }
+        deviceCard.addView(secondaryRow, Ui.matchWrap());
+        Ui.margins(secondaryRow, this, 0, 10, 0, 0);
+
+        reconnectButton = Ui.primaryButton(this, "إعادة الاتصال بالكمبيوتر");
+        reconnectButton.setOnClickListener(v -> {
+            toast("بنحاول نوصل لـ " + (pairing != null ? pairing.name : "الكمبيوتر") + "…");
+            reconnect(true);
+        });
+        reconnectButton.setVisibility(View.GONE);
+        deviceCard.addView(reconnectButton, Ui.matchWrap());
+        Ui.margins(reconnectButton, this, 0, 10, 0, 0);
+
+        // Files card
+        LinearLayout filesCard = card(root, 16);
+        filesCard.addView(Ui.text(this, "ملفاتك", 18, Ui.TEXT, true), Ui.matchWrap());
+        filesHint = Ui.text(this, "", 13.5f, Ui.MUTED, false);
+        filesCard.addView(filesHint, Ui.matchWrap());
+        Ui.margins(filesHint, this, 0, 4, 0, 0);
+
+        pickButton = Ui.ghostButton(this, "اختر ملفات من الموبايل");
+        pickButton.setTextSize(16);
+        pickButton.setBackground(Ui.outline(this, Ui.TEAL, 18));
+        pickButton.setOnClickListener(v -> pickFiles());
+        filesCard.addView(pickButton, Ui.matchWrap());
+        Ui.margins(pickButton, this, 0, 14, 0, 0);
+
+        fileListBox = Ui.column(this);
+        filesCard.addView(fileListBox, Ui.matchWrap());
+
+        // Progress + result
+        progressBox = Ui.column(this);
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(1000);
+        progressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.TEAL));
+        progressBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(Ui.LINE));
+        progressText = Ui.text(this, "", 14, Ui.MUTED, false);
+        progressBox.addView(progressBar, Ui.matchWrap());
+        progressBox.addView(progressText, Ui.matchWrap());
+        Ui.margins(progressText, this, 0, 8, 0, 0);
+        progressBox.setVisibility(View.GONE);
+        filesCard.addView(progressBox, Ui.matchWrap());
+        Ui.margins(progressBox, this, 0, 16, 0, 0);
+
+        resultText = Ui.text(this, "", 15.5f, Ui.LIME, true);
+        resultText.setVisibility(View.GONE);
+        filesCard.addView(resultText, Ui.matchWrap());
+        Ui.margins(resultText, this, 0, 14, 0, 0);
+
+        // Big send button
+        sendButton = Ui.primaryButton(this, "إرسال");
+        sendButton.setTextSize(20);
+        sendButton.setPadding(Ui.dp(this, 20), Ui.dp(this, 18), Ui.dp(this, 20), Ui.dp(this, 18));
+        sendButton.setOnClickListener(v -> sendAll());
+        root.addView(sendButton, Ui.matchWrap());
+        Ui.margins(sendButton, this, 0, 18, 0, 0);
+
+        // Updates card
+        LinearLayout updateCard = card(root, 16);
+        updateCard.addView(Ui.text(this, "التحديثات", 18, Ui.TEXT, true), Ui.matchWrap());
+        TextView updateSub = Ui.text(this,
+                "أنت على إصدار " + UpdateManager.CURRENT_VERSION_NAME
+                        + ". التطبيق بيتحقق من التحديثات لوحده عند الفتح. لو في نسخة جديدة دوس «حدّث النسخة» "
+                        + "وهي هتنزّل وتتحقق من بصمتها، وبعدين أندرويد هيطلب منك دوسة تأكيد واحدة للتثبيت — "
+                        + "بياناتك واتصالك بالكمبيوتر هيفضلوا زي ما هما.",
+                13.5f, Ui.MUTED, false);
+        updateCard.addView(updateSub, Ui.matchWrap());
+        Ui.margins(updateSub, this, 0, 4, 0, 0);
+
+        updateStatus = Ui.text(this, "لسه ما اتحققناش من التحديثات.", 14, Ui.MUTED, false);
+        updateCard.addView(updateStatus, Ui.matchWrap());
+        Ui.margins(updateStatus, this, 0, 12, 0, 0);
+
+        updateNotes = Ui.text(this, "", 13.5f, Ui.MUTED, false);
+        updateNotes.setVisibility(View.GONE);
+        updateCard.addView(updateNotes, Ui.matchWrap());
+        Ui.margins(updateNotes, this, 0, 6, 0, 0);
+
+        updateProgressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        updateProgressBar.setMax(1000);
+        updateProgressBar.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.TEAL));
+        updateProgressBar.setProgressBackgroundTintList(android.content.res.ColorStateList.valueOf(Ui.LINE));
+        updateProgressBar.setVisibility(View.GONE);
+        updateCard.addView(updateProgressBar, Ui.matchWrap());
+        Ui.margins(updateProgressBar, this, 0, 12, 0, 0);
+
+        updateProgressText = Ui.text(this, "", 13.5f, Ui.MUTED, false);
+        updateProgressText.setVisibility(View.GONE);
+        updateCard.addView(updateProgressText, Ui.matchWrap());
+        Ui.margins(updateProgressText, this, 0, 6, 0, 0);
+
+        // One button only: checks when idle/up-to-date, installs the new
+        // version when one is available. The update link is embedded and
+        // never shown.
+        updateButton = Ui.primaryButton(this, "حدّث النسخة");
+        updateButton.setOnClickListener(v -> {
+            if (updateDownloaded) installDownloadedUpdate();
+            else if (pendingUpdate != null) downloadAndInstallUpdate();
+            else checkForUpdate(true);
+        });
+        updateCard.addView(updateButton, Ui.matchWrap());
+        Ui.margins(updateButton, this, 0, 14, 0, 0);
+        Ui.pressFeedback(updateButton);
+
+        TextView footer = Ui.text(this,
+                "النقل بيتم داخل شبكتك المحلية مباشرة ومشفّر بـ TLS — لا إنترنت، لا خوادم خارجية، لا سحب من الباقة.\n"
+                        + "لازم الموبايل والكمبيوتر يكونوا على نفس الواي فاي، أو الكمبيوتر متصل بهوت سبوت الموبايل مع إيقاف بيانات الهاتف.\n"
+                        + "واصل إصدار " + UpdateManager.CURRENT_VERSION_NAME,
+                12.5f, Ui.MUTED, false);
+        footer.setGravity(Gravity.CENTER);
+        root.addView(footer, Ui.matchWrap());
+        Ui.margins(footer, this, 8, 20, 8, 0);
+
+        setContentView(scroll);
+        Ui.animateEntrance(root, this);
+        Ui.pressFeedback(sendButton);
+        Ui.pressFeedback(scanButton);
+        Ui.pressFeedback(pickButton);
+        Ui.pressFeedback(reconnectButton);
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // Rotation, folding/unfolding, split-screen resize or a system
+        // font-size change: rebuild the layout for the new dimensions
+        // while keeping pairing, picked files and transfer state.
+        buildUi();
+        refreshStatusUi();
+        refreshFilesUi();
+    }
+
+    private LinearLayout card(LinearLayout parent, int topMarginDp) {
+        LinearLayout c = Ui.column(this);
+        c.setBackground(Ui.card(this));
+        int pad = Ui.isNarrow(this) ? 16 : 20;
+        c.setPadding(Ui.dp(this, pad), Ui.dp(this, pad), Ui.dp(this, pad), Ui.dp(this, pad));
+        parent.addView(c, Ui.matchWrap());
+        Ui.margins(c, this, 0, topMarginDp, 0, 0);
+        return c;
+    }
+
+    private void refreshStatusUi() {
+        if (pairing == null) {
+            statusTitle.setText("لسه ما اتصلناش بكمبيوتر");
+            statusSub.setText("افتح برنامج «واصل» على الكمبيوتر وامسح رمز QR اللي هيظهر على شاشته — مرة واحدة بس، وبعد كده الاتصال بيتم لوحده.");
+            statusDot.setBackground(Ui.rounded(Color.parseColor("#64748B"), 99, this));
+            scanButton.setVisibility(View.VISIBLE);
+            forgetButton.setVisibility(View.GONE);
+            reconnectButton.setVisibility(View.GONE);
+        } else if (!pairing.hasFingerprint()) {
+            // Pairing saved by v1.1, before TLS: one fresh scan binds the
+            // encryption fingerprint, then everything is automatic again.
+            statusTitle.setText(pairing.name + " — مسح واحد جديد للتشفير");
+            statusSub.setText("حدّثنا الاتصال عشان يبقى مشفّرًا بـ TLS. امسح رمز QR اللي على شاشة الكمبيوتر مرة واحدة بس "
+                    + "عشان الموبايل يحفظ بصمة تشفيره، وبعد كده الاتصال والإرسال هيشتغلوا لوحدهم زي قبل كده.");
+            statusDot.setBackground(Ui.rounded(Color.parseColor("#F59E0B"), 99, this));
+            scanButton.setVisibility(View.VISIBLE);
+            scanButton.setText("امسح رمز QR لتفعيل التشفير");
+            forgetButton.setVisibility(View.VISIBLE);
+            reconnectButton.setVisibility(View.GONE);
+        } else if (fingerprintFailed) {
+            statusTitle.setText(pairing.name + " — بصمة التشفير مش مطابقة");
+            statusSub.setText("الجهاز اللي بيرد مش هو الكمبيوتر اللي مسحنا رمزه، أو رمز الاتصال اتجدد على الكمبيوتر. "
+                    + "ما بعتنا أي ملفات حفاظًا على أمانك. امسح رمز QR اللي على شاشة كمبيوترك من جديد.");
+            statusDot.setBackground(Ui.rounded(Ui.DANGER, 99, this));
+            scanButton.setVisibility(View.VISIBLE);
+            scanButton.setText("امسح رمز QR من جديد");
+            forgetButton.setVisibility(View.VISIBLE);
+            reconnectButton.setVisibility(View.GONE);
+        } else if (connected) {
+            statusTitle.setText("متصل بـ " + pairing.name + "");
+            statusSub.setText("اتصال مشفّر بـ TLS، واتأكدنا من بصمة الكمبيوتر. اختر ملفاتك ودوس إرسال.");
+            statusDot.setBackground(Ui.rounded(Ui.LIME, 99, this));
+            scanButton.setVisibility(View.GONE);
+            forgetButton.setVisibility(View.VISIBLE);
+            reconnectButton.setVisibility(View.GONE);
+        } else if (authFailed) {
+            statusTitle.setText(pairing.name + " — محتاجين مسح جديد");
+            statusSub.setText("رمز الاتصال اتغير على الكمبيوتر (غالبًا دوست «رمز QR جديد» هناك). امسح رمز QR اللي على شاشته وهترجعوا متصلين.");
+            statusDot.setBackground(Ui.rounded(Ui.DANGER, 99, this));
+            scanButton.setVisibility(View.VISIBLE);
+            scanButton.setText("امسح رمز QR الجديد");
+            forgetButton.setVisibility(View.VISIBLE);
+            reconnectButton.setVisibility(View.GONE);
+        } else {
+            statusTitle.setText(pairing.name + " — مش متصل دلوقتي");
+            statusSub.setText("الكمبيوتر مش بيرد. اتأكد إن برنامج «واصل» شغال عليه وإنكم على نفس الواي فاي (أو هوت سبوت الموبايل). "
+                    + "أول ما يرجع هنتصل بيه لوحدنا من غير مسح QR تاني.");
+            statusDot.setBackground(Ui.rounded(Color.parseColor("#F59E0B"), 99, this));
+            scanButton.setVisibility(View.VISIBLE);
+            scanButton.setText("امسح رمز QR من جديد");
+            forgetButton.setVisibility(View.VISIBLE);
+            reconnectButton.setVisibility(View.VISIBLE);
+        }
+        // Badge + card border mirror the state so it reads instantly.
+        if (connected) {
+            statusBadge.setText("●  متصل الآن بالكمبيوتر  ·  اتصال مشفّر");
+            statusBadge.setTextColor(Ui.LIME);
+            statusBadge.setBackground(Ui.outline(this, Ui.LIME, Ui.RADIUS_PILL));
+            deviceCard.setBackground(Ui.cardAccent(this, Ui.LIME));
+        } else if (pairing == null) {
+            statusBadge.setText("○  لسه ما فيش اتصال — امسح رمز QR");
+            statusBadge.setTextColor(Ui.MUTED);
+            statusBadge.setBackground(Ui.outline(this, Ui.LINE, Ui.RADIUS_PILL));
+            deviceCard.setBackground(Ui.card(this));
+        } else if (fingerprintFailed || authFailed) {
+            statusBadge.setText("●  الاتصال موقوف — محتاجين مسح QR جديد");
+            statusBadge.setTextColor(Ui.DANGER);
+            statusBadge.setBackground(Ui.outline(this, Ui.DANGER, Ui.RADIUS_PILL));
+            deviceCard.setBackground(Ui.cardAccent(this, Ui.DANGER));
+        } else {
+            statusBadge.setText("●  غير متصل دلوقتي — بندور على الكمبيوتر");
+            statusBadge.setTextColor(Ui.AMBER);
+            statusBadge.setBackground(Ui.outline(this, Ui.AMBER, Ui.RADIUS_PILL));
+            deviceCard.setBackground(Ui.cardAccent(this, Ui.AMBER));
+        }
+        statusBadge.setContentDescription(statusBadge.getText());
+        Ui.pulseDot(statusDot, connected);
+        refreshSendEnabled();
+    }
+
+    private void refreshFilesUi() {
+        fileListBox.removeAllViews();
+        long total = 0;
+        for (Picked f : files) total += Math.max(0, f.size);
+        filesHint.setText(files.isEmpty()
+                ? "صور، فيديوهات، مستندات، أي ملفات — اختر اللي عايز تبعته."
+                : files.size() + " ملف · الحجم الكلي " + Ui.fmtSize(total));
+
+        for (Picked f : files) {
+            LinearLayout row = Ui.row(this);
+            row.setPadding(0, Ui.dp(this, 10), 0, Ui.dp(this, 10));
+
+            TextView glyph = Ui.text(this, Ui.fileKind(f.name), 12.5f, Ui.TEAL, true);
+            glyph.setGravity(Gravity.CENTER);
+            glyph.setBackground(Ui.outline(this, Ui.LINE, 12));
+            glyph.setContentDescription("نوع الملف: " + Ui.fileKind(f.name));
+            row.addView(glyph, new LinearLayout.LayoutParams(
+                    Ui.dp(this, 56), Ui.dp(this, 40)));
+
+            LinearLayout texts = Ui.column(this);
+            TextView name = Ui.text(this, f.name, 15, Ui.TEXT, true);
+            name.setMaxLines(1);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            String sub = Ui.fmtSize(Math.max(0, f.size));
+            if ("done".equals(f.state)) sub += " · وصل";
+            else if ("failed".equals(f.state)) sub += " · ما وصلش، هيكمّل عند إعادة الإرسال";
+            else if ("sending".equals(f.state)) sub += " · بيتنقل… " + Ui.fmtSize(f.sent);
+            TextView subView = Ui.text(this, sub, 12.5f,
+                    "failed".equals(f.state) ? Ui.DANGER : Ui.MUTED, false);
+            texts.addView(name);
+            texts.addView(subView);
+            LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            tp.setMarginStart(Ui.dp(this, 10));
+            row.addView(texts, tp);
+
+            if (!sending) {
+                TextView remove = Ui.text(this, "✕", 17, Ui.MUTED, true);
+                remove.setGravity(Gravity.CENTER);
+                remove.setContentDescription("إزالة " + f.name);
+                remove.setPadding(Ui.dp(this, 10), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
+                remove.setOnClickListener(v -> {
+                    files.remove(f);
+                    refreshFilesUi();
+                });
+                row.addView(remove, new LinearLayout.LayoutParams(
+                        Ui.dp(this, 48), Ui.dp(this, 48)));
+            }
+            fileListBox.addView(row, Ui.matchWrap());
+
+            View divider = new View(this);
+            divider.setBackgroundColor(Ui.LINE);
+            fileListBox.addView(divider, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, Ui.dp(this, 1))));
+        }
+        refreshSendEnabled();
+    }
+
+    private void refreshSendEnabled() {
+        boolean ready = !sending && pairing != null && connected && pairing.hasFingerprint() && !fingerprintFailed
+                && files.stream().anyMatch(f -> !"done".equals(f.state));
+        sendButton.setEnabled(ready);
+        sendButton.setAlpha(ready ? 1f : 0.45f);
+        if (sending) sendButton.setText("جارٍ الإرسال…");
+        else if (pairing == null) sendButton.setText("امسح QR الأول");
+        else if (!connected) sendButton.setText("مش متصل بالكمبيوتر — الإرسال هيشتغل أول ما نتصل");
+        else if (files.isEmpty()) sendButton.setText("اختر ملفات الأول");
+        else sendButton.setText("إرسال إلى " + pairing.name + "");
+    }
+
+    // ------------------------------------------------------------- pairing
+
+    private SharedPreferences prefs() {
+        return getSharedPreferences("wasel", MODE_PRIVATE);
+    }
+
+    private WaselClient.Pairing loadPairing() {
+        String saved = prefs().getString("pairing", null);
+        if (saved == null) return null;
+        try {
+            return WaselClient.Pairing.fromJson(saved);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void savePairing() {
+        try {
+            if (pairing == null) prefs().edit().remove("pairing").apply();
+            else prefs().edit().putString("pairing", pairing.toJson().toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void forgetPairing() {
+        pairing = null;
+        connected = false;
+        authFailed = false;
+        fingerprintFailed = false;
+        savePairing();
+        scanButton.setText("امسح رمز QR من الكمبيوتر");
+        refreshStatusUi();
+    }
+
+    private void startScan() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+            return;
+        }
+        startActivityForResult(new Intent(this, ScanActivity.class), REQ_SCAN);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_CAMERA
+                && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            startScan();
+        } else if (requestCode == REQ_CAMERA) {
+            toast("محتاجين إذن الكاميرا عشان نمسح رمز QR بس — مش بنصور أي حاجة تانية.");
+        }
+    }
+
+    private void onScanned(String payload) {
+        WaselClient.Pairing scanned;
+        try {
+            scanned = WaselClient.Pairing.fromJson(payload);
+        } catch (Exception e) {
+            toast("الرمز ده مش رمز «واصل». امسح الرمز اللي على شاشة الكمبيوتر.");
+            return;
+        }
+        if (!scanned.hasFingerprint()) {
+            toast("رمز QR ده من نسخة قديمة من برنامج الكمبيوتر من غير تشفير. "
+                    + "حدّث برنامج الويندوز لأحدث إصدار الأول، وبعدين امسح الرمز الجديد.");
+            return;
+        }
+        pairing = scanned;
+        connected = false;
+        authFailed = false;
+        fingerprintFailed = false;
+        savePairing();
+        refreshStatusUi();
+        reconnect(true);
+    }
+
+    /**
+     * hello() heartbeat with discovery fallback if the PC's IP changed.
+     * Runs on launch, on resume, every few seconds while the app is open,
+     * and from the reconnect button — so reopening the Windows app or
+     * returning to the same network reconnects without rescanning QR.
+     */
+    private void reconnect(boolean announce) {
+        if (pairing == null || heartbeatInFlight || !pairing.hasFingerprint() || fingerprintFailed) return;
+        heartbeatInFlight = true;
+        io.execute(() -> {
+            String result = client.hello(pairing);
+            long now = System.currentTimeMillis();
+            if (result == null && (announce || now - lastDiscoveryAt > 30000)) {
+                // Discovery only refreshes the address; token + pinned
+                // fingerprint from the QR code are kept untouched.
+                lastDiscoveryAt = now;
+                for (WaselClient.Pairing found : client.discover(2500)) {
+                    if (found.name.equals(pairing.name)) {
+                        pairing.hosts = found.hosts;
+                        pairing.port = found.port;
+                        pairing.activeHost = found.activeHost;
+                        result = client.hello(pairing);
+                        break;
+                    }
+                }
+            }
+            final String r = result;
+            runOnUiThread(() -> {
+                heartbeatInFlight = false;
+                boolean wasConnected = connected;
+                connected = r != null && !"unauthorized".equals(r)
+                        && !"fingerprint-mismatch".equals(r) && !"needs-rescan".equals(r);
+                authFailed = "unauthorized".equals(r);
+                fingerprintFailed = "fingerprint-mismatch".equals(r);
+                if (connected) {
+                    lastHelloOkAt = System.currentTimeMillis();
+                    savePairing();
+                    if (announce || !wasConnected) {
+                        toast("اتصلنا بـ " + pairing.name + " اختر ملفاتك ودوس إرسال");
+                        if (deviceCard != null) Ui.popIn(deviceCard);
+                    }
+                } else if (announce && fingerprintFailed) {
+                    toast("بصمة تشفير الكمبيوتر مش مطابقة امسح رمز QR اللي على شاشته من جديد.");
+                } else if (announce && !authFailed) {
+                    toast("لسه مش عارفين نوصل لـ " + pairing.name
+                            + ". اتأكد إن البرنامج شغال على الكمبيوتر وإنكم على نفس الشبكة.");
+                }
+                refreshStatusUi();
+            });
+        });
+    }
+
+    private final Runnable heartbeatTick = new Runnable() {
+        @Override
+        public void run() {
+            if (pairing != null && !sending && !authFailed && !fingerprintFailed) reconnect(false);
+            heartbeat.postDelayed(this, 8000);
+        }
+    };
+
+    private void discover() {
+        toast("بندور على كمبيوتر «واصل» على الشبكة…");
+        io.execute(() -> {
+            List<WaselClient.Pairing> found = client.discover(3000);
+            runOnUiThread(() -> {
+                if (found.isEmpty()) {
+                    toast("ما لقيناش كمبيوتر. اتأكد إن برنامج «واصل» شغال وإنكم على نفس الشبكة.");
+                } else if (pairing != null) {
+                    reconnect(true);
+                } else {
+                    toast("لقينا «" + found.get(0).name + "» على الشبكة امسح رمز QR اللي على شاشته عشان تتصل بيه بأمان.");
+                }
+            });
+        });
+    }
+
+    // --------------------------------------------------------------- files
+
+    private void pickFiles() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(intent, REQ_PICK);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null) return;
+        if (requestCode == REQ_SCAN) {
+            String payload = data.getStringExtra(ScanActivity.EXTRA_PAYLOAD);
+            if (payload != null) onScanned(payload);
+        } else if (requestCode == REQ_PICK) {
+            List<Uri> uris = new ArrayList<>();
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) uris.add(clip.getItemAt(i).getUri());
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+            for (Uri uri : uris) addPicked(uri);
+            resultText.setVisibility(View.GONE);
+            refreshFilesUi();
+        }
+    }
+
+    private void addPicked(Uri uri) {
+        try {
+            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (Exception ignored) {
+        }
+        Picked f = new Picked();
+        f.uri = uri;
+        f.name = "ملف";
+        f.size = -1;
+        try (Cursor c = getContentResolver().query(uri,
+                new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                int nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                int sizeIdx = c.getColumnIndex(OpenableColumns.SIZE);
+                if (nameIdx >= 0 && !c.isNull(nameIdx)) f.name = c.getString(nameIdx);
+                if (sizeIdx >= 0 && !c.isNull(sizeIdx)) f.size = c.getLong(sizeIdx);
+            }
+        } catch (Exception ignored) {
+        }
+        files.add(f);
+    }
+
+    /** Some providers don't report a size; materialize to cache so we can stream with a length. */
+    private void ensureSize(Picked f) throws Exception {
+        if (f.size >= 0) return;
+        File tmp = new File(getCacheDir(), "wasel-" + f.transferId);
+        try (InputStream in = getContentResolver().openInputStream(f.uri);
+             OutputStream out = new FileOutputStream(tmp)) {
+            byte[] buf = new byte[128 * 1024];
+            int n;
+            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+        }
+        f.uri = Uri.fromFile(tmp);
+        f.size = tmp.length();
+    }
+
+    private void sendAll() {
+        if (sending || pairing == null) return;
+        sending = true;
+        resultText.setVisibility(View.GONE);
+        progressBox.setVisibility(View.VISIBLE);
+        Ui.smoothProgress(progressBar, 0);
+        progressText.setText("بنبدأ الإرسال…");
+        refreshFilesUi();
+        refreshSendEnabled();
+
+        List<Picked> queue = new ArrayList<>();
+        for (Picked f : files) if (!"done".equals(f.state)) queue.add(f);
+
+        io.execute(() -> {
+            int doneCount = 0;
+            long totalBytes = 0;
+            for (Picked f : queue) totalBytes += Math.max(0, f.size);
+            long finishedBytes = 0;
+
+            for (Picked f : queue) {
+                final long base = finishedBytes;
+                final long total = Math.max(1, totalBytes);
+                try {
+                    ensureSize(f);
+                    runOnUiThread(() -> {
+                        f.state = "sending";
+                        refreshFilesUi();
+                    });
+                    // One automatic retry: resume makes the second attempt cheap.
+                    Exception lastError = null;
+                    for (int attempt = 0; attempt < 2; attempt++) {
+                        try {
+                            client.upload(pairing, f.transferId, f.name, f.size,
+                                    () -> getContentResolver().openInputStream(f.uri),
+                                    (sent, size, speed) -> runOnUiThread(() -> {
+                                        f.sent = sent;
+                                        Ui.smoothProgress(progressBar, (int) ((base + sent) * 1000 / total));
+                                        progressText.setText("بيتنقل: " + f.name + " · "
+                                                + Ui.fmtSize(sent) + " / " + Ui.fmtSize(size)
+                                                + (speed > 0 ? " · " + Ui.fmtSize(speed) + "/ث" : ""));
+                                    }));
+                            lastError = null;
+                            break;
+                        } catch (Exception e) {
+                            lastError = e;
+                        }
+                    }
+                    if (lastError != null) throw lastError;
+                    f.state = "done";
+                    f.sent = f.size;
+                    doneCount++;
+                } catch (Exception e) {
+                    f.state = "failed";
+                    f.error = String.valueOf(e.getMessage());
+                    if (WaselClient.isFingerprintMismatch(e)) {
+                        runOnUiThread(() -> {
+                            fingerprintFailed = true;
+                            connected = false;
+                            refreshStatusUi();
+                        });
+                    }
+                }
+                finishedBytes += Math.max(0, f.size);
+                runOnUiThread(this::refreshFilesUi);
+            }
+
+            final int done = doneCount;
+            final int all = queue.size();
+            runOnUiThread(() -> {
+                sending = false;
+                progressBox.setVisibility(View.GONE);
+                resultText.setVisibility(View.VISIBLE);
+                    Ui.popIn(resultText);
+                if (done == all) {
+                    resultText.setTextColor(Ui.LIME);
+                    resultText.setText("وصلت كل الملفات إلى " + pairing.name
+                            + " — هتلاقيها في مجلد Downloads\\Wasel");
+                    files.clear();
+                } else {
+                    resultText.setTextColor(Ui.DANGER);
+                    resultText.setText("وصل " + done + " من " + all
+                            + " ملف. اللي ما وصلش لسه في القائمة — دوس إرسال تاني وهيكمّل من حيث وقف.");
+                    files.removeIf(f -> "done".equals(f.state));
+                }
+                refreshFilesUi();
+                refreshSendEnabled();
+            });
+        });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        heartbeat.removeCallbacks(heartbeatTick);
+        heartbeat.post(heartbeatTick);
+        // Back from the "install unknown apps" settings screen?
+        if (pendingInstall && getPackageManager().canRequestPackageInstalls()) {
+            pendingInstall = false;
+            launchInstaller();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        heartbeat.removeCallbacks(heartbeatTick);
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        heartbeat.removeCallbacks(heartbeatTick);
+        io.shutdownNow();
+        updateIo.shutdownNow();
+        super.onDestroy();
+    }
+
+    // -------------------------------------------------------------- updates
+
+    private String manifestUrl() {
+        return UpdateManager.DEFAULT_MANIFEST_URL;
+    }
+
+    private void setUpdateStatus(String text, int color) {
+        updateStatus.setText(text);
+        updateStatus.setTextColor(color);
+    }
+
+    private void checkForUpdate(boolean manual) {
+        if (updateBusy) return;
+        String url = manifestUrl();
+        updateBusy = true;
+        setUpdateStatus("بنتحقق من وجود تحديث…", Ui.MUTED);
+        updateButton.setEnabled(false);
+        updateButton.setText("بنتحقق من التحديثات…");
+        updateNotes.setVisibility(View.GONE);
+        updateIo.execute(() -> {
+            try {
+                UpdateManager.Manifest manifest = UpdateManager.fetchManifest(url);
+                runOnUiThread(() -> {
+                    updateBusy = false;
+                    if (UpdateManager.isNewer(manifest)) {
+                        pendingUpdate = manifest;
+                        updateDownloaded = false;
+                        setUpdateStatus("في تحديث جديد: إصدار " + manifest.version
+                                + " (أنت على " + UpdateManager.CURRENT_VERSION_NAME + ")", Ui.LIME);
+                        if (manifest.notes != null && !manifest.notes.isEmpty()) {
+                            updateNotes.setText("الجديد في الإصدار ده:\n" + manifest.notes);
+                            updateNotes.setVisibility(View.VISIBLE);
+                        }
+                        updateButton.setText("حدّث النسخة إلى " + manifest.version);
+                        updateButton.setEnabled(true);
+                        Ui.popIn(updateButton);
+                    } else {
+                        pendingUpdate = null;
+                        setUpdateStatus("أنت على أحدث إصدار (" + UpdateManager.CURRENT_VERSION_NAME + ")", Ui.LIME);
+                        updateButton.setText("حدّث النسخة");
+                        updateButton.setEnabled(true);
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    updateBusy = false;
+                    updateButton.setText("حدّث النسخة");
+                    updateButton.setEnabled(true);
+                    setUpdateStatus("" + e.getMessage(), Ui.DANGER);
+                });
+            }
+        });
+    }
+
+    private void downloadAndInstallUpdate() {
+        if (updateBusy || pendingUpdate == null) return;
+        updateBusy = true;
+        updateButton.setEnabled(false);
+        updateProgressBar.setVisibility(View.VISIBLE);
+        Ui.smoothProgress(updateProgressBar, 0);
+        updateProgressText.setVisibility(View.VISIBLE);
+        updateProgressText.setText("بننزّل التحديث…");
+        setUpdateStatus("بننزّل إصدار " + pendingUpdate.version + "…", Ui.MUTED);
+        final UpdateManager.Manifest manifest = pendingUpdate;
+        updateIo.execute(() -> {
+            try {
+                File apk = ApkProvider.updateApkFile(this);
+                UpdateManager.downloadApk(manifest, apk, (downloaded, total) ->
+                        runOnUiThread(() -> {
+                            if (total > 0) {
+                                Ui.smoothProgress(updateProgressBar, (int) (downloaded * 1000 / total));
+                                updateProgressText.setText(Ui.fmtSize(downloaded) + " / "
+                                        + Ui.fmtSize(total) + " · " + (downloaded * 100 / total) + "٪");
+                            } else {
+                                updateProgressText.setText(Ui.fmtSize(downloaded));
+                            }
+                        }));
+                runOnUiThread(() -> {
+                    updateBusy = false;
+                    updateProgressBar.setVisibility(View.GONE);
+                    updateProgressText.setVisibility(View.GONE);
+                    updateDownloaded = true;
+                    setUpdateStatus("اتأكدنا من بصمة التحديث جاهز للتثبيت.", Ui.LIME);
+                    updateButton.setText("تثبيت التحديث");
+                    updateButton.setEnabled(true);
+                    installDownloadedUpdate();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    updateBusy = false;
+                    updateProgressBar.setVisibility(View.GONE);
+                    updateProgressText.setVisibility(View.GONE);
+                    updateButton.setEnabled(true);
+                    setUpdateStatus("" + e.getMessage(), Ui.DANGER);
+                });
+            }
+        });
+    }
+
+    /**
+     * Android requires one user confirmation to install outside Google
+     * Play, plus a one-time "install unknown apps" permission for Wasel.
+     * Data and pairing are preserved either way.
+     */
+    private void installDownloadedUpdate() {
+        if (!getPackageManager().canRequestPackageInstalls()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("خطوة أخيرة للتثبيت")
+                    .setMessage("أندرويد بيطلب إذن «تثبيت تطبيقات غير معروفة» لتطبيق واصل مرة واحدة بس، "
+                            + "عشان يقدر يثبّت تحديثاته بنفسه. فعّل الإذن وارجع، والتثبيت هيكمل لوحده. "
+                            + "بياناتك واتصالك بالكمبيوتر مش هيتأثروا.")
+                    .setPositiveButton("فتح الإعدادات", (dialog, which) -> {
+                        pendingInstall = true;
+                        Intent intent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:" + getPackageName()));
+                        startActivity(intent);
+                    })
+                    .setNegativeButton("مش دلوقتي", null)
+                    .show();
+            return;
+        }
+        launchInstaller();
+    }
+
+    private void launchInstaller() {
+        File apk = ApkProvider.updateApkFile(this);
+        if (!apk.isFile()) {
+            setUpdateStatus("ملف التحديث مش موجود. دوس «تحديث الآن» عشان ننزّله تاني.", Ui.DANGER);
+            return;
+        }
+        Uri uri = ApkProvider.updateApkUri();
+        grantUriPermission("com.android.packageinstaller", uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        Intent intent = new Intent(Intent.ACTION_VIEW);
+        intent.setDataAndType(uri, "application/vnd.android.package-archive");
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(intent);
+            setUpdateStatus("دوس «تثبيت» في شاشة أندرويد، والتطبيق هيتحدث ويرجع زي ما كان باتصاله بالكمبيوتر.", Ui.LIME);
+        } catch (Exception e) {
+            setUpdateStatus("تعذر فتح مثبّت أندرويد: " + e.getMessage(), Ui.DANGER);
+        }
+    }
+
+    private void toast(String msg) {
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+    }
+}

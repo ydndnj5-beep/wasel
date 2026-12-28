@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""End-to-end protocol test: runs the real Wasel server binary (Linux build
+of the same Go code shipped as Wasel-Windows.exe), decodes the actual QR
+PNG with ZXing (same library the Android app uses), then simulates the
+phone over pinned TLS: fingerprint accept/reject, hello, upload, duplicate
+name, interrupted upload + resume, discovery, auth rejection, QR rotation
+(new token + new fingerprint), and persistence across restart.
+
+Dashboard is plain HTTP on loopback (127.0.0.1:47823); the phone link is
+TLS on 47821 with the certificate fingerprint taken from the QR code,
+exactly like the Android client."""
+import hashlib
+import http.client
+import http.server
+import json
+import threading
+import os
+import socket
+import ssl
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+import uuid
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOME = "/tmp/wasel-test-home"
+DASH = "http://127.0.0.1:47823"
+PHONE_HOST, PHONE_PORT = "127.0.0.1", 47821
+
+
+def dash_req(path, method="GET", headers=None, data=None):
+    r = urllib.request.Request(DASH + path, method=method, headers=headers or {}, data=data)
+    try:
+        with urllib.request.urlopen(r, timeout=10) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+class FingerprintMismatch(Exception):
+    pass
+
+
+def phone_req(path, token, fingerprint, method="GET", headers=None, data=None):
+    """HTTPS request that pins the QR fingerprint like the Android app:
+    the certificate is checked right after the handshake, before the
+    token or any file bytes are sent."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE  # identity = pinned fingerprint below
+    conn = http.client.HTTPSConnection(PHONE_HOST, PHONE_PORT, timeout=15, context=ctx)
+    conn.connect()
+    der = conn.sock.getpeercert(binary_form=True)
+    presented = hashlib.sha256(der).hexdigest()
+    if presented != fingerprint:
+        conn.close()
+        raise FingerprintMismatch(f"presented {presented} != pinned {fingerprint}")
+    all_headers = {"Authorization": f"Bearer {token}",
+                   "X-Device-Name": urllib.parse.quote("هاتف تجريبي")}
+    all_headers.update(headers or {})
+    conn.request(method, path, body=data, headers=all_headers)
+    resp = conn.getresponse()
+    body = resp.read()
+    conn.close()
+    return resp.status, body
+
+
+def upload(token, fingerprint, transfer_id, name, content, offset=0):
+    headers = {
+        "X-Transfer-Id": transfer_id,
+        "X-File-Name": urllib.parse.quote(name),
+        "X-File-Size": str(len(content)),
+        "X-Offset": str(offset),
+        "Content-Type": "application/octet-stream",
+    }
+    return phone_req("/v1/upload", token, fingerprint, "POST", headers, content[offset:])
+
+
+def decode_qr():
+    status, png = dash_req("/qr.png")
+    assert status == 200 and png[:8] == b"\x89PNG\r\n\x1a\n", "qr png"
+    with open("/tmp/wasel-qr.png", "wb") as f:
+        f.write(png)
+    jdk = os.path.join(ROOT, ".toolchains", "jdk", "bin")
+    zxing = os.path.join(ROOT, ".toolchains", "dl", "zxing-core.jar")
+    subprocess.run([os.path.join(jdk, "javac"), "-cp", zxing, "-d", "/tmp",
+                    os.path.join(ROOT, "tests", "QrDecode.java")], check=True)
+    out = subprocess.run([os.path.join(jdk, "java"), "-cp", f"/tmp:{zxing}", "QrDecode",
+                          "/tmp/wasel-qr.png"], check=True, capture_output=True, text=True)
+    return json.loads(out.stdout.strip())
+
+
+def start_server(env):
+    server = subprocess.Popen(
+        [os.path.join(ROOT, "build", "wasel-linux-test")],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for _ in range(50):
+        try:
+            status, body = dash_req("/")
+            if status == 200:
+                return server, body
+        except Exception:
+            time.sleep(0.2)
+    raise AssertionError("dashboard did not come up")
+
+
+def main():
+    subprocess.run(["rm", "-rf", HOME], check=True)
+    os.makedirs(HOME)
+    env = dict(os.environ, HOME=HOME, WASEL_NO_BROWSER="1",
+               WASEL_MANIFEST_URL="http://127.0.0.1:47999/update-manifest.json")
+    server, body = start_server(env)
+    try:
+        assert "واصل".encode() in body and "اتصال مشفّر".encode() in body, "dashboard"
+        assert "حدّث النسخة".encode() in body and b"manifestUrl" not in body, "update UI must be one button, link hidden"
+        print("PASS dashboard serves Arabic UI with encrypted indicator on loopback")
+
+        payload = decode_qr()
+        assert payload["app"] == "wasel" and payload["v"] == 2 and payload["port"] == 47821
+        assert payload["tls"] is True and len(payload["fp"]) == 64, payload
+        assert len(payload["token"]) == 32 and payload["hosts"], payload
+        token, fingerprint = payload["token"], payload["fp"]
+        print(f"PASS QR decodes to v2 pairing payload with TLS fingerprint (hosts={payload['hosts']})")
+
+        # wrong fingerprint: rejected before token/upload is sent
+        try:
+            phone_req("/v1/hello", token, "0" * 64, "POST", data=b"")
+            raise AssertionError("wrong fingerprint accepted")
+        except FingerprintMismatch:
+            print("PASS wrong fingerprint rejected at handshake (nothing sent)")
+
+        # plain HTTP to the phone port must not work anymore
+        try:
+            sock = socket.create_connection((PHONE_HOST, PHONE_PORT), timeout=5)
+            sock.sendall(f"POST /v1/hello HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+            reply = sock.recv(4096)
+            sock.close()
+            assert b'"ok":true' not in reply and b"200" not in reply.split(b"\r\n")[0], reply
+            print("PASS plain HTTP refused on the TLS phone port")
+        except (ConnectionResetError, socket.timeout):
+            print("PASS plain HTTP refused on the TLS phone port")
+
+        # auth over TLS
+        status, _ = phone_req("/v1/hello", "wrong", fingerprint, "POST", data=b"")
+        assert status == 401, status
+        status, body = phone_req("/v1/hello", token, fingerprint, "POST", data=b"")
+        hello = json.loads(body)
+        assert status == 200 and hello["ok"] and hello["encrypted"] is True, body
+        assert hello["fingerprint"] == fingerprint, hello
+        print("PASS hello over TLS rejects bad token, accepts QR token + pinned fingerprint")
+
+        folder = os.path.join(HOME, "Downloads", "Wasel")
+
+        content = os.urandom(3 * 1024 * 1024)
+        status, body = upload(token, fingerprint, str(uuid.uuid4()), "صورة العيلة.jpg", content)
+        assert status == 200, body
+        saved = open(os.path.join(folder, "صورة العيلة.jpg"), "rb").read()
+        assert hashlib.sha256(saved).digest() == hashlib.sha256(content).digest()
+        print("PASS 3MB upload over TLS with Arabic filename, hash identical")
+
+        content2 = b"second version"
+        status, body = upload(token, fingerprint, str(uuid.uuid4()), "صورة العيلة.jpg", content2)
+        assert status == 200 and json.loads(body)["name"] == "صورة العيلة (1).jpg", body
+        print("PASS duplicate filename saved as 'صورة العيلة (1).jpg'")
+
+        # interrupted upload over TLS -> .part kept -> resume completes
+        big = os.urandom(2 * 1024 * 1024)
+        tid = str(uuid.uuid4())
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        raw = socket.create_connection((PHONE_HOST, PHONE_PORT), timeout=10)
+        sock = ctx.wrap_socket(raw, server_hostname="wasel.local")
+        assert hashlib.sha256(sock.getpeercert(binary_form=True)).hexdigest() == fingerprint
+        headers = (
+            f"POST /v1/upload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n"
+            f"X-Transfer-Id: {tid}\r\nX-File-Name: {urllib.parse.quote('فيديو.mp4')}\r\n"
+            f"X-File-Size: {len(big)}\r\nX-Offset: 0\r\n"
+            f"Content-Length: {len(big)}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        sock.sendall(headers + big[:700_000])
+        sock.close()
+        time.sleep(0.5)
+        status, body = phone_req(f"/v1/upload-state?transferId={tid}", token, fingerprint)
+        received = json.loads(body)["received"]
+        assert 0 < received <= 700_000, received
+        status, body = upload(token, fingerprint, tid, "فيديو.mp4", big, offset=received)
+        assert status == 200, body
+        saved = open(os.path.join(folder, "فيديو.mp4"), "rb").read()
+        assert hashlib.sha256(saved).digest() == hashlib.sha256(big).digest()
+        print(f"PASS interrupted TLS upload resumed from {received} bytes, hash identical")
+
+        status, body = upload(token, fingerprint, str(uuid.uuid4()), "../../evil.txt", b"x")
+        assert status == 200 and json.loads(body)["name"] == "evil.txt", body
+        assert os.path.exists(os.path.join(folder, "evil.txt"))
+        print("PASS path traversal neutralized")
+
+        try:
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp.settimeout(3)
+            udp.sendto(b"WASEL_DISCOVER_V1", ("127.0.0.1", 47822))
+            data, _ = udp.recvfrom(2048)
+            found = json.loads(data)
+            assert found["app"] == "wasel" and "token" not in found and "fp" not in found, found
+            print(f"PASS UDP discovery reply (name={found['name']}, no token/fingerprint leaked)")
+        except PermissionError:
+            print("SKIP UDP discovery: this VM blocks UDP sends (responder binds OK; QR path is primary)")
+
+        status, body = dash_req("/v1/status")
+        st = json.loads(body)
+        assert len(st["files"]) >= 4 and st["lastPhone"] == "هاتف تجريبي", st
+        assert st["version"] == "1.3.1" and st["phoneConnected"] is True, st
+        assert st["tls"] is True and st["fingerprint"] == fingerprint, st
+        assert "manifestUrl" not in st["update"], st["update"]
+        print(f"PASS dashboard status: {len(st['files'])} files, phone connected live over TLS, v{st['version']}")
+
+        # --- in-app update: local manifest server (http allowed on localhost)
+        dummy_exe = b"not-a-real-exe"
+        manifest = {
+            "app": "wasel", "version": "9.9.9", "versionCode": 99,
+            "notes": "تحديث تجريبي",
+            "windows": {"url": "http://127.0.0.1:47999/Wasel-Windows.exe",
+                        "sha256": "0" * 64, "size": len(dummy_exe)},
+            "android": {"url": "https://example.com/Wasel-Android.apk",
+                        "sha256": "1" * 64, "size": 1},
+        }
+
+        class ManifestHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/update-manifest.json":
+                    data = json.dumps(manifest).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                elif self.path == "/Wasel-Windows.exe":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(dummy_exe)))
+                    self.end_headers()
+                    self.wfile.write(dummy_exe)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        manifest_server = http.server.ThreadingHTTPServer(("127.0.0.1", 47999), ManifestHandler)
+        threading.Thread(target=manifest_server.serve_forever, daemon=True).start()
+        try:
+            status, _ = dash_req("/v1/update/check", "POST", {}, b"")
+            assert status == 200, status
+            for _ in range(50):
+                st = json.loads(dash_req("/v1/status")[1])
+                if st["update"]["state"] == "available":
+                    break
+                time.sleep(0.2)
+            assert st["update"]["state"] == "available" and st["update"]["version"] == "9.9.9", st["update"]
+            print("PASS update check finds v9.9.9 from local manifest")
+
+            binary_before = open(os.path.join(ROOT, "build", "wasel-linux-test"), "rb").read()
+            status, _ = dash_req("/v1/update/apply", "POST", {}, b"")
+            assert status == 200, status
+            for _ in range(50):
+                st = json.loads(dash_req("/v1/status")[1])
+                if st["update"]["state"] == "error":
+                    break
+                time.sleep(0.2)
+            assert st["update"]["state"] == "error" and "SHA-256" in st["update"]["message"], st["update"]
+            binary_after = open(os.path.join(ROOT, "build", "wasel-linux-test"), "rb").read()
+            assert binary_before == binary_after
+            print("PASS update with wrong SHA-256 refused, current version untouched")
+        finally:
+            manifest_server.shutdown()
+
+        # --- persistence: restart, same token + same fingerprint still work
+        server.terminate()
+        server.wait(timeout=10)
+        server, _ = start_server(env)
+        status, body = phone_req("/v1/hello", token, fingerprint, "POST", data=b"")
+        assert status == 200, "pairing/TLS identity did not survive restart"
+        payload2 = decode_qr()
+        assert payload2["token"] == token and payload2["fp"] == fingerprint, payload2
+        st = json.loads(dash_req("/v1/status")[1])
+        assert st["phoneConnected"] is True and st["lastPhone"] == "هاتف تجريبي", st
+        assert "manifestUrl" not in st["update"], st["update"]
+        print("PASS pairing token + TLS fingerprint survive restart (no QR rescan, update link hidden)")
+
+        # --- rotation revokes token AND fingerprint
+        status, _ = dash_req("/v1/rotate-token", "POST", {}, b"")
+        assert status == 200, status
+        payload3 = decode_qr()
+        assert payload3["token"] != token and payload3["fp"] != fingerprint, payload3
+        try:
+            phone_req("/v1/hello", token, fingerprint, "POST", data=b"")
+            raise AssertionError("old fingerprint still accepted after rotation")
+        except FingerprintMismatch:
+            pass
+        status, _ = phone_req("/v1/hello", token, payload3["fp"], "POST", data=b"")
+        assert status == 401, status
+        status, _ = phone_req("/v1/hello", payload3["token"], payload3["fp"], "POST", data=b"")
+        assert status == 200, status
+        print("PASS QR rotation revokes old token + old fingerprint; new QR connects")
+
+        print("\nALL TESTS PASSED")
+    finally:
+        server.terminate()
+        try:
+            print("--- server log ---")
+            print(server.stdout.read()[:2000])
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()
