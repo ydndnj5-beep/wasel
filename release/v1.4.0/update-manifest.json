@@ -1,0 +1,17 @@
+{
+  "app": "wasel",
+  "version": "1.4.0",
+  "versionCode": 10,
+  "notes": "واصل 1.4.0: شوف ملفات موبايلك من الكمبيوتر واختار اللي عايزه ونزّله (بعد تفعيل «السماح للكمبيوتر بتصفح ملفاتي» من التطبيق)، زرار تحديث في البرنامجين، وشريط عنوان نافذة الكمبيوتر بقى بلون البرنامج.",
+  "publishedAt": "2026-12-28T15:49:23Z",
+  "windows": {
+    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.4.0/Wasel-Windows.exe",
+    "sha256": "a164ea18c81016e279252cceaafd5f04e80dcbc80580f38b1e892b5014ef7f54",
+    "size": 7363584
+  },
+  "android": {
+    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.4.0/Wasel-Android.apk",
+    "sha256": "d4b48e3eb187137cee776fb458ccb6fb99a33d71c814a75da481c91399b53e12",
+    "size": 402645
+  }
+}
