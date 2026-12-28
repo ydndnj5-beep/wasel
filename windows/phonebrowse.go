@@ -113,13 +113,33 @@ func (s *server) enqueueLocked(cmd phoneCommand) {
 	}
 }
 
+// phoneStateLocked distinguishes a live phone from one that is
+// probably asleep/dozing (screen off, service waking) and from a
+// truly gone phone. A single missed poll must not flap the UI to
+// "disconnected" — the v1.5.1 screen-off complaint.
+func (s *server) phoneStateLocked() string {
+	if s.lastSeen == 0 {
+		return "disconnected"
+	}
+	age := time.Now().Unix() - s.lastSeen
+	switch {
+	case age < 45:
+		return "connected"
+	case age < 180:
+		return "waking"
+	default:
+		return "disconnected"
+	}
+}
+
 func (s *server) phoneConnectedLocked() bool {
-	return s.lastSeen > 0 && time.Now().Unix()-s.lastSeen < 40
+	return s.phoneStateLocked() != "disconnected"
 }
 
 var browseErrorText = map[string][2]string{
 	"browse_disabled":   {"disabled", "تصفح الملفات مقفول على الموبايل. افتح التطبيق وفعّل «السماح للكمبيوتر بتصفح ملفاتي»."},
 	"permission_needed": {"permission", "الموبايل محتاج إذن الوصول للملفات. افتح التطبيق وفعّل «السماح للكمبيوتر بتصفح ملفاتي» واسمح بالإذن."},
+	"all_files_needed":  {"all_files_needed", "عشان تشوف كل مجلدات التلفون، افتح تطبيق واصل على الموبايل ودوس «إظهار كل مجلدات التلفون» واسمح بالوصول لكل الملفات، وبعدين دوس تحديث هنا."},
 	"downloads_folder":  {"downloads_folder", "أندرويد بيحجب ملفات مجلد التنزيلات عن التطبيقات. افتح تطبيق واصل على الموبايل ودوس «اختيار مجلد التنزيلات» واختار مجلد Download مرة واحدة، وبعدها هيفتح هنا على طول."},
 }
 
@@ -209,10 +229,10 @@ func (s *server) handlePhoneList(w http.ResponseWriter, r *http.Request) {
 			s.mu.Unlock()
 		}
 		writeListResult(w, res)
-	case <-time.After(25 * time.Second):
+	case <-time.After(40 * time.Second):
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok": false, "state": "timeout",
-			"error": "الموبايل ما ردش. اتأكد إن تطبيق واصل شغال على الموبايل وإن «إبقاء الاتصال» وتصفح الملفات مفعّلين فيه، وبعدين جرّب تاني.",
+			"ok": false, "state": "waking",
+			"error": "التلفون نايم أو بيصحى دلوقتي (الشاشة مقفولة). سيبه ثواني ودوس «تحديث» — الاتصال بيرجع لوحده من غير ما تفتح التطبيق، بشرط «إبقاء الاتصال» وإذن الإشعارات والبطارية بدون قيود مفعّلين على الموبايل.",
 		})
 	}
 }
@@ -308,7 +328,7 @@ func (s *server) handlePhoneThumb(w http.ResponseWriter, r *http.Request) {
 		s.browse.thumbs[cacheKey] = res.data
 		s.browse.thumbMu.Unlock()
 		serveJPEG(w, res.data)
-	case <-time.After(20 * time.Second):
+	case <-time.After(35 * time.Second):
 		http.Error(w, "thumbnail timeout", http.StatusGatewayTimeout)
 	}
 }
@@ -403,7 +423,10 @@ func (s *server) handlePhonePoll(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 
 		remaining := time.Until(deadline)
-		if remaining <= 0 {
+		if remaining > 5*time.Second {
+			remaining = 5 * time.Second // wake to refresh lastSeen
+		}
+		if time.Until(deadline) <= 0 {
 			s.touchPhone(r)
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "command": nil, "commands": []phoneCommand{}})
 			return
@@ -412,6 +435,7 @@ func (s *server) handlePhonePoll(w http.ResponseWriter, r *http.Request) {
 		case <-notify:
 			// A command was queued; loop to collect the batch.
 		case <-time.After(remaining):
+			s.touchPhone(r) // phone is holding this poll: it is alive
 		case <-r.Context().Done():
 			return
 		}

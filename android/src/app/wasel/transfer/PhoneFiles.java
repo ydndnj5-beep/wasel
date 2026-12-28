@@ -10,6 +10,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
@@ -37,7 +38,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * Phone file browsing for the paired PC (v1.5.0), consent-gated by the
  * «السماح للكمبيوتر بتصفح ملفاتي» toggle — only called when it is ON.
  *
- * Least-privilege access, no MANAGE_EXTERNAL_STORAGE:
+ * MediaStore least-privilege by default; full-storage tree only with
+ * explicit All Files Access the user grants for «كل مجلدات التلفون».
  *  - MediaStore collections behind the normal runtime media permissions.
  *  - The Downloads folder: Android 13+ hides other apps' downloads from
  *    MediaStore.Downloads/Files queries, which is why the category used
@@ -91,6 +93,17 @@ public final class PhoneFiles {
         return new String[]{Manifest.permission.READ_EXTERNAL_STORAGE};
     }
 
+    /** All-files access (MANAGE_EXTERNAL_STORAGE), user-granted in Settings. */
+    public static boolean hasAllFilesAccess(Context ctx) {
+        if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+        return ctx.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
+    public static File storageRoot() {
+        return Environment.getExternalStorageDirectory();
+    }
+
     public static boolean hasMediaPermission(Context ctx) {
         for (String p : neededPermissions()) {
             if (ctx.checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED) return true;
@@ -120,6 +133,11 @@ public final class PhoneFiles {
         } else {
             all = new ArrayList<>();
             if ("root".equals(path)) {
+                if (hasAllFilesAccess(ctx)) {
+                    all.add(dir("fs:", "كل مجلدات التلفون"));
+                } else {
+                    all.add(dir("fs:", "كل مجلدات التلفون (فعّل إظهار كل المجلدات من التطبيق)"));
+                }
                 all.add(dir("media:images", "الصور"));
                 all.add(dir("media:video", "الفيديو"));
                 all.add(dir("media:audio", "الصوت"));
@@ -137,6 +155,8 @@ public final class PhoneFiles {
                     if (!hasMediaPermission(ctx)) throw new Exception("permission_needed");
                     listMedia(ctx, kind, null, all);
                 }
+            } else if (path.equals("fs:") || path.startsWith("fs:")) {
+                listFs(ctx, path.substring(3), all);
             } else if (path.startsWith("saf:")) {
                 if (safTreeUri == null || safTreeUri.isEmpty())
                     throw new Exception("permission_needed");
@@ -161,7 +181,7 @@ public final class PhoneFiles {
     public static JSONObject search(Context ctx, String query, String safTreeUri,
                                     String downloadsTreeUri, int offset, int limit)
             throws Exception {
-        if (!hasMediaPermission(ctx) && (safTreeUri == null || safTreeUri.isEmpty())
+        if (!hasAllFilesAccess(ctx) && !hasMediaPermission(ctx) && (safTreeUri == null || safTreeUri.isEmpty())
                 && (downloadsTreeUri == null || downloadsTreeUri.isEmpty())) {
             throw new Exception("permission_needed");
         }
@@ -178,6 +198,10 @@ public final class PhoneFiles {
                 listDownloads(ctx, downloadsTreeUri, all, q);
             } catch (Exception ignored) {
             }
+        }
+        if (hasAllFilesAccess(ctx) && q != null && !q.isEmpty()) {
+            try { searchFs(storageRoot(), q.toLowerCase(Locale.US), all, new int[]{0}); }
+            catch (Exception ignored) { }
         }
         // De-duplicate the same file seen via two collections.
         Set<String> seen = new HashSet<>();
@@ -424,6 +448,66 @@ public final class PhoneFiles {
 
     // ---------------------------------------------------------------- opening
 
+    // ------------------------------------------------------- full storage tree
+
+    /** Resolve a base64 relative path strictly inside the storage root. */
+    static File resolveFs(String relB64) throws Exception {
+        String rel = relB64 == null || relB64.isEmpty() ? "" : unb64(relB64);
+        File root = storageRoot().getCanonicalFile();
+        File target = rel.isEmpty() ? root : new File(root, rel).getCanonicalFile();
+        String rp = root.getPath(), tp = target.getPath();
+        if (!tp.equals(rp) && !tp.startsWith(rp + File.separator)) {
+            throw new Exception("bad_id"); // root escape blocked
+        }
+        return target;
+    }
+
+    private static String relOf(File root, File f) {
+        String rp = root.getPath(), tp = f.getPath();
+        return tp.length() <= rp.length() ? "" : tp.substring(rp.length() + 1);
+    }
+
+    private static void listFs(Context ctx, String relB64, List<Entry> out) throws Exception {
+        if (!hasAllFilesAccess(ctx)) throw new Exception("all_files_needed");
+        File dirF = resolveFs(relB64);
+        if (!dirF.isDirectory()) throw new Exception("bad_path");
+        File root = storageRoot().getCanonicalFile();
+        File[] kids = dirF.listFiles();
+        if (kids == null) return; // Android-restricted folder: shows empty
+        for (File k : kids) {
+            if (out.size() >= MAX_SCAN) break;
+            String rel = relOf(root, k.getCanonicalFile());
+            if (k.isDirectory()) out.add(dir("fs:" + b64(rel), k.getName()));
+            else out.add(file("fs-file:" + b64(rel), k.getName(), k.length(),
+                    k.lastModified() / 1000, kindForMime(null, k.getName())));
+        }
+    }
+
+    private static void searchFs(File dirF, String q, List<Entry> out, int[] visited) {
+        if (visited[0] > 30000 || out.size() >= MAX_SCAN) return;
+        File[] kids = dirF.listFiles();
+        if (kids == null) return;
+        File root;
+        try { root = storageRoot().getCanonicalFile(); } catch (Exception e) { return; }
+        for (File k : kids) {
+            visited[0]++;
+            if (k.isDirectory()) {
+                // Skip other apps' private sandboxes: Android blocks them
+                // even with all-files access on newer versions.
+                String p = k.getPath().replace('\\', '/');
+                if (p.endsWith("/Android/data") || p.endsWith("/Android/obb")) continue;
+                searchFs(k, q, out, visited);
+            } else if (k.getName().toLowerCase(Locale.US).contains(q)) {
+                try {
+                    String rel = relOf(root, k.getCanonicalFile());
+                    out.add(file("fs-file:" + b64(rel), k.getName(), k.length(),
+                            k.lastModified() / 1000, kindForMime(null, k.getName())));
+                } catch (Exception ignored) { }
+            }
+            if (out.size() >= MAX_SCAN) return;
+        }
+    }
+
     /** Resolves an opaque file id minted by list() to a content Uri. */
     public static Opened open(Context ctx, String fileId, String safTreeUri,
                               String downloadsTreeUri) throws Exception {
@@ -439,6 +523,14 @@ public final class PhoneFiles {
                 throw new Exception("bad_id");
             }
             o.uri = ContentUris.withAppendedId(collectionFor(parts[1]), id);
+        } else if (fileId.startsWith("fs-file:")) {
+            if (!hasAllFilesAccess(ctx)) throw new Exception("all_files_needed");
+            File target = resolveFs(fileId.substring("fs-file:".length()));
+            if (!target.isFile()) throw new Exception("bad_id");
+            o.uri = Uri.fromFile(target);
+            o.name = target.getName();
+            o.size = target.length();
+            return o;
         } else if (fileId.startsWith("saf-file:") || fileId.startsWith("dl-file:")) {
             boolean dl = fileId.startsWith("dl-file:");
             String tree = dl ? downloadsTreeUri : safTreeUri;
@@ -506,6 +598,26 @@ public final class PhoneFiles {
         }
         if (bmp == null && "image".equals(kind)) {
             bmp = decodeSampled(ctx, o.uri, target);
+        }
+        if (bmp == null && "video".equals(kind)) {
+            try {
+                android.media.MediaMetadataRetriever r =
+                        new android.media.MediaMetadataRetriever();
+                r.setDataSource(ctx, o.uri);
+                bmp = r.getFrameAtTime(1_000_000,
+                        android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                r.release();
+                if (bmp != null && Math.max(bmp.getWidth(), bmp.getHeight()) > target) {
+                    float scale = (float) target
+                            / Math.max(bmp.getWidth(), bmp.getHeight());
+                    Bitmap scaled = Bitmap.createScaledBitmap(bmp,
+                            Math.max(1, (int) (bmp.getWidth() * scale)),
+                            Math.max(1, (int) (bmp.getHeight() * scale)), true);
+                    bmp.recycle();
+                    bmp = scaled;
+                }
+            } catch (Exception ignored) {
+            }
         }
         if (bmp == null) throw new Exception("no_thumb");
         ByteArrayOutputStream bos = new ByteArrayOutputStream();

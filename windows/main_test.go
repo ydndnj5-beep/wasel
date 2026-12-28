@@ -66,3 +66,16 @@ func TestPrivateLanGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestPhoneStateOf(t *testing.T) {
+	now := int64(1_800_000_000)
+	cases := map[int64]string{
+		0: "disconnected", now - 5: "connected", now - 44: "connected",
+		now - 45: "waking", now - 179: "waking", now - 180: "disconnected",
+	}
+	for last, want := range cases {
+		if got := phoneStateOf(last, now); got != want {
+			t.Errorf("phoneStateOf(%d) = %s, want %s", last, got, want)
+		}
+	}
+}

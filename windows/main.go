@@ -31,8 +31,8 @@ import (
 )
 
 const (
-	appVersion     = "1.5.1"
-	appVersionCode = 12
+	appVersion     = "1.5.2"
+	appVersionCode = 13
 	defaultPort    = 47821 // phone-facing TLS port (in the QR code)
 	dashboardPort  = 47823 // loopback-only dashboard port
 	discoveryPort  = 47822
@@ -491,11 +491,26 @@ func (s *server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"tls": true, "encrypted": true, "fingerprint": s.fingerprint(),
 		"hosts": lanHosts(), "folder": s.folder,
 		"lastPhone": lastPhone, "lastSeen": lastSeen, "now": now,
-		"phoneConnected": lastSeen > 0 && now-lastSeen < 40,
+		"phoneConnected": lastSeen > 0 && now-lastSeen < 180,
+		"phoneState":     phoneStateOf(lastSeen, now),
 		"update":         s.updateSnapshot(),
 		"phoneBrowse":    s.browseSnapshot(),
 		"transfers":      transfers, "files": files,
 	})
+}
+
+func phoneStateOf(lastSeen, now int64) string {
+	if lastSeen == 0 {
+		return "disconnected"
+	}
+	switch age := now - lastSeen; {
+	case age < 45:
+		return "connected"
+	case age < 180:
+		return "waking"
+	default:
+		return "disconnected"
+	}
 }
 
 func (s *server) handleRotate(w http.ResponseWriter, r *http.Request) {

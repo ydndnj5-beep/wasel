@@ -218,7 +218,7 @@ def main():
         status, body = dash_req("/v1/status")
         st = json.loads(body)
         assert len(st["files"]) >= 4 and st["lastPhone"] == "هاتف تجريبي", st
-        assert st["version"] == "1.5.1" and st["phoneConnected"] is True, st
+        assert st["version"] == "1.5.2" and st["phoneConnected"] is True, st
         assert st["tls"] is True and st["fingerprint"] == fingerprint, st
         assert "manifestUrl" not in st["update"], st["update"]
         print(f"PASS dashboard status: {len(st['files'])} files, phone connected live over TLS, v{st['version']}")
@@ -358,9 +358,22 @@ def main():
             ],
             "media:docs": [{"id": "media:docs:9", "name": "تقرير-نهائي.docx", "isDir": False,
                             "size": 222, "at": 1700000102, "kind": "doc"}],
+            "fs:": [
+                {"id": "fs:RG93bmxvYWQ", "name": "Download", "isDir": True, "size": 0, "at": 0, "kind": "folder"},
+                {"id": "fs:RElDSU0", "name": "DCIM", "isDir": True, "size": 0, "at": 0, "kind": "folder"},
+                {"id": "fs:V2hhdHNBcHA", "name": "WhatsApp", "isDir": True, "size": 0, "at": 0, "kind": "folder"},
+                {"id": "fs-file:bm90ZXMudHh0", "name": "notes.txt", "isDir": False,
+                 "size": 42, "at": 1700000200, "kind": "doc"},
+            ],
+            "fs:RG93bmxvYWQ": [
+                {"id": "fs-file:RG93bmxvYWQvcGhvdG8uanBn", "name": "photo.jpg",
+                 "isDir": False, "size": 2048, "at": 1700000201,
+                 "kind": "image", "thumb": True},
+            ],
         }
 
-        def simulate_phone(enabled, entries=None, rounds=1):
+        thumb_failures = {"left": 0}
+        def simulate_phone(enabled, entries=None, rounds=1, delay=0):
             """Long-poll and answer commands like the Android service."""
             def answer(cmd):
                 if cmd["type"] in ("list", "search"):
@@ -383,7 +396,11 @@ def main():
                     phone_req("/v1/phone/result", tok3, fp3, "POST",
                               data=json.dumps(res).encode())
                 elif cmd["type"] == "thumb":
-                    if not enabled or ".." in cmd.get("fileId", ""):
+                    if thumb_failures["left"] > 0:
+                        thumb_failures["left"] -= 1
+                        phone_req(f"/v1/phone/blob?id={cmd['id']}", tok3, fp3,
+                                  "POST", {"X-Wasel-Error": "sleeping"}, b"")
+                    elif not enabled or ".." in cmd.get("fileId", ""):
                         phone_req(f"/v1/phone/blob?id={cmd['id']}", tok3, fp3,
                                   "POST", {"X-Wasel-Error": "bad_id"}, b"")
                     else:
@@ -392,6 +409,8 @@ def main():
                 return cmd
             def run():
                 got = []
+                if delay:
+                    time.sleep(delay)  # sleeping phone waking up
                 for _ in range(rounds):
                     st_, bd = phone_req("/v1/phone/poll", tok3, fp3, "POST",
                                         data=json.dumps({"browseEnabled": enabled}).encode())
@@ -492,6 +511,38 @@ def main():
         print("PASS pull download: hash identical, traversal neutralized, duplicates numbered")
 
 
+        # --- full-storage tree (v1.5.2): every folder, search, download
+        for path, expect in [("fs:", 4), ("fs:RG93bmxvYWQ", 1)]:
+            simulate_phone(True)
+            status, body = dash_req("/v1/phone/list", "POST",
+                                    {"Content-Type": "application/json"},
+                                    json.dumps({"path": path, "refresh": True}).encode())
+            r = json.loads(body)
+            assert r["ok"] is True and r["total"] == expect, (path, r)
+        print("PASS full-storage tree lists every folder incl. Download/DCIM/WhatsApp")
+
+        # sleeping phone: delayed answer still completes (screen off)
+        simulate_phone(True, delay=3)
+        t0 = time.time()
+        status, body = dash_req("/v1/phone/list", "POST",
+                                {"Content-Type": "application/json"},
+                                json.dumps({"path": "fs:", "refresh": True}).encode())
+        r = json.loads(body)
+        assert r["ok"] is True and time.time() - t0 >= 3, r
+        st = json.loads(dash_req("/v1/status")[1])
+        assert st["phoneState"] == "connected" and st["phoneConnected"] is True, st
+        print("PASS delayed (sleeping) phone answer completes; state=connected")
+
+        # thumbnail fails once (phone asleep) then succeeds on retry
+        thumb_failures["left"] = 1
+        simulate_phone(True)
+        status, _ = dash_req("/v1/phone/thumb?id=fs-file%3ARG93bmxvYWQvcGhvdG8uanBn&at=1700000201")
+        assert status == 404, status
+        simulate_phone(True)
+        status, body = dash_req("/v1/phone/thumb?id=fs-file%3ARG93bmxvYWQvcGhvdG8uanBn&at=1700000201&r=1")
+        assert status == 200 and body[:3] == b"\xff\xd8\xff", status
+        print("PASS thumbnail retry succeeds after a sleeping-phone failure")
+
         # --- calm UI + quit control (v1.3.4 user feedback)
         status, body = dash_req("/")
         html = body.decode("utf-8")
@@ -500,6 +551,9 @@ def main():
         assert "ملفات الموبايل" in html and "تنزيل المحدد" in html, "phone files section missing"
         assert "phone-grid" in html and "lightbox" in html and "عرض المزيد" in html, "thumb grid/lightbox missing"
         assert "⟳ تحديث" in html and "F5" in html, "refresh button/shortcut missing"
+        assert "thumbError" in html and "retryFailedThumbs" in html, "thumb retry missing"
+        assert "التلفون نايم" in html and "phoneState" in html, "waking state missing"
+        assert "كل مجلدات التلفون" in html, "full-tree label missing"
         print("PASS dashboard calm (no looping animation) with quit control")
 
         status, _ = dash_req("/v1/quit", "POST", {}, b"")

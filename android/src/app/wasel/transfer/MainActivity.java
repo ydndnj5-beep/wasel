@@ -18,6 +18,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.provider.OpenableColumns;
 import android.view.Gravity;
@@ -123,6 +124,12 @@ public class MainActivity extends Activity {
     private Button downloadsFolderButton;
     private TextView browseStatus;
     private Button browseFolderButton;
+    private TextView keepStatus;
+    private Button notifButton;
+    private Button batteryButton;
+    private Button allFilesButton;
+    private TextView allFilesStatus;
+    private final Handler transferWatch = new Handler(Looper.getMainLooper());
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -281,6 +288,24 @@ public class MainActivity extends Activity {
                         + "لوحده أول ما تفتح التطبيق.",
                 12.5f, Ui.MUTED, false);
         deviceCard.addView(keepSub, Ui.matchWrap());
+        keepStatus = Ui.text(this, "", 13.5f, Ui.MUTED, true);
+        deviceCard.addView(keepStatus, Ui.matchWrap());
+        Ui.margins(keepStatus, this, 0, 10, 0, 0);
+        notifButton = Ui.ghostButton(this, "السماح بإشعار الاتصال");
+        notifButton.setOnClickListener(v -> requestNotificationPermission());
+        deviceCard.addView(notifButton, Ui.matchWrap());
+        Ui.margins(notifButton, this, 0, 8, 0, 0);
+        batteryButton = Ui.ghostButton(this, "السماح لواصل بالعمل بدون قيود بطارية");
+        batteryButton.setOnClickListener(v -> requestBatteryExemption());
+        deviceCard.addView(batteryButton, Ui.matchWrap());
+        Ui.margins(batteryButton, this, 0, 8, 0, 0);
+        TextView batterySub = Ui.text(this,
+                "بعض التلفونات بتقفل التطبيقات في الخلفية توفيرًا للبطارية، "
+                        + "فالاتصال يفصل أول ما الشاشة تقفل. السماح ده بيخلي واصل "
+                        + "يفضل متصل وينقل حتى والشاشة مقفولة.",
+                12.5f, Ui.MUTED, false);
+        deviceCard.addView(batterySub, Ui.matchWrap());
+        Ui.margins(batterySub, this, 0, 6, 0, 0);
 
         // Files card
         LinearLayout filesCard = card(root, 16);
@@ -367,6 +392,14 @@ public class MainActivity extends Activity {
                 12.5f, Ui.MUTED, false);
         browseCard.addView(dlSub, Ui.matchWrap());
         Ui.margins(dlSub, this, 0, 6, 0, 0);
+
+        allFilesButton = Ui.primaryButton(this, "إظهار كل مجلدات التلفون");
+        allFilesButton.setOnClickListener(v -> requestAllFilesAccess());
+        browseCard.addView(allFilesButton, Ui.matchWrap());
+        Ui.margins(allFilesButton, this, 0, 12, 0, 0);
+        allFilesStatus = Ui.text(this, "", 13.5f, Ui.MUTED, false);
+        browseCard.addView(allFilesStatus, Ui.matchWrap());
+        Ui.margins(allFilesStatus, this, 0, 8, 0, 0);
 
         browseStatus = Ui.text(this, "", 13.5f, Ui.MUTED, false);
         browseCard.addView(browseStatus, Ui.matchWrap());
@@ -659,6 +692,13 @@ public class MainActivity extends Activity {
             startScan();
         } else if (requestCode == REQ_CAMERA) {
             toast("محتاجين إذن الكاميرا عشان نمسح رمز QR بس — مش بنصور أي حاجة تانية.");
+        } else if (requestCode == REQ_NOTIF_PERM) {
+            ConnectionService.ensureRunning(this);
+            refreshKeepUi();
+            if (!notificationsGranted()) {
+                toast("من غير إذن الإشعارات، أندرويد ممكن يوقف الاتصال "
+                        + "أول ما الشاشة تقفل. تقدر تسمح بيه من الزرار اللي في التطبيق.");
+            }
         } else if (requestCode == REQ_MEDIA_PERM) {
             refreshBrowseUi();
             if (!PhoneFiles.hasMediaPermission(this) && browseEnabled()) {
@@ -931,120 +971,79 @@ public class MainActivity extends Activity {
     }
 
     private void sendAll() {
-        if (sending || pairing == null) return;
-        ConnectionService.ensureRunning(this);
+        if (pairing == null) return;
+        // Uploads are owned by ConnectionService, not this screen:
+        // locking the phone or leaving the app cannot stop them, and
+        // the queue is persisted so even process death resumes.
+        java.util.List<ConnectionService.UploadItem> items = new ArrayList<>();
+        for (Picked f : files) {
+            if ("done".equals(f.state)) continue;
+            ConnectionService.UploadItem it = new ConnectionService.UploadItem();
+            it.uri = f.uri.toString();
+            it.name = f.name;
+            it.size = f.size;
+            it.transferId = f.transferId;
+            items.add(it);
+            f.state = "sending";
+        }
+        if (items.isEmpty()) return;
         sending = true;
         resultText.setVisibility(View.GONE);
         progressBox.setVisibility(View.VISIBLE);
-        Ui.smoothProgress(progressBar, 0);
-        progressText.setText("بنبدأ الإرسال…");
+        progressText.setText("بنبدأ الإرسال… هيكمّل حتى لو قفلت الشاشة");
         refreshFilesUi();
         refreshSendEnabled();
+        ConnectionService.enqueueUploads(this, items);
+        watchTransfers();
+    }
 
-        List<Picked> queue = new ArrayList<>();
-        for (Picked f : files) if (!"done".equals(f.state)) queue.add(f);
-
-        io.execute(() -> {
-            // Up to 3 files in parallel: on a fast LAN several streams
-            // fill the link far better than one, especially with many
-            // small files. Aggregate progress/speed/ETA across all.
-            long totalBytes = 0;
-            for (Picked f : queue) totalBytes += Math.max(0, f.size);
-            final long total = Math.max(1, totalBytes);
-            AtomicLong sentTotal = new AtomicLong();
-            AtomicInteger doneCount = new AtomicInteger();
-            AtomicLong lastUi = new AtomicLong();
-            long startedAt = System.nanoTime();
-            ExecutorService pool = Executors.newFixedThreadPool(3);
-            java.util.concurrent.CountDownLatch latch =
-                    new java.util.concurrent.CountDownLatch(queue.size());
-            for (Picked f : queue) {
-                pool.execute(() -> {
-                    try {
-                        ensureSize(f);
-                        runOnUiThread(() -> {
-                            f.state = "sending";
-                            refreshFilesUi();
-                        });
-                        Exception lastError = null;
-                        for (int attempt = 0; attempt < 2; attempt++) {
-                            final long[] prev = {0};
-                            try {
-                                client.upload(pairing, f.transferId, f.name, f.size,
-                                        () -> getContentResolver().openInputStream(f.uri),
-                                        (sent, size, speed) -> {
-                                            long delta = sent - prev[0];
-                                            if (delta < 0) delta = sent;
-                                            prev[0] = sent;
-                                            long agg = sentTotal.addAndGet(delta);
-                                            long now = System.nanoTime();
-                                            if (agg < total && now - lastUi.get() < 200_000_000L) return;
-                                            lastUi.set(now);
-                                            double secs = (now - startedAt) / 1e9;
-                                            long aggSpeed = secs > 0.3 ? (long) (agg / secs) : speed;
-                                            long eta = aggSpeed > 0 ? (total - agg) / aggSpeed : 0;
-                                            runOnUiThread(() -> {
-                                                f.sent = sent;
-                                                Ui.smoothProgress(progressBar,
-                                                        (int) (agg * 1000 / total));
-                                                progressText.setText("بيتنقل: "
-                                                        + Ui.fmtSize(agg) + " / " + Ui.fmtSize(total)
-                                                        + (aggSpeed > 0 ? " · " + Ui.fmtSize(aggSpeed)
-                                                                + "/ث · فاضل " + etaText(eta) : ""));
-                                            });
-                                        });
-                                lastError = null;
-                                break;
-                            } catch (Exception e) {
-                                lastError = e;
-                                sentTotal.addAndGet(-prev[0]);
-                            }
-                        }
-                        if (lastError != null) throw lastError;
-                        f.state = "done";
-                        f.sent = f.size;
-                        doneCount.incrementAndGet();
-                    } catch (Exception e) {
-                        f.state = "failed";
-                        f.error = String.valueOf(e.getMessage());
-                        if (WaselClient.isFingerprintMismatch(e)) {
-                            runOnUiThread(() -> {
-                                fingerprintFailed = true;
-                                connected = false;
-                                refreshStatusUi();
-                            });
-                        }
-                    } finally {
-                        runOnUiThread(this::refreshFilesUi);
-                        latch.countDown();
-                    }
-                });
+    private final Runnable transferTick = new Runnable() {
+        @Override public void run() {
+            ConnectionService.TransferSnapshot snap = ConnectionService.snapshot();
+            for (Picked f : files) {
+                String st = snap.states.get(f.transferId);
+                if (st != null) f.state = st;
             }
-            try { latch.await(); } catch (InterruptedException ignored) { }
-            pool.shutdown();
-
-            final int done = doneCount.get();
-            final int all = queue.size();
-            runOnUiThread(() -> {
+            if (snap.totalBytes > 0) {
+                Ui.smoothProgress(progressBar,
+                        (int) (snap.sentBytes * 1000 / snap.totalBytes));
+                long eta = snap.speedBps > 0
+                        ? (snap.totalBytes - snap.sentBytes) / snap.speedBps : 0;
+                progressText.setText("بيتنقل: " + Ui.fmtSize(snap.sentBytes)
+                        + " / " + Ui.fmtSize(snap.totalBytes)
+                        + (snap.speedBps > 0 ? " · " + Ui.fmtSize(snap.speedBps)
+                                + "/ث · فاضل " + etaText(eta) : "")
+                        + " — هيكمّل حتى والشاشة مقفولة");
+            }
+            refreshFilesUi();
+            if (snap.active) {
+                transferWatch.postDelayed(this, 600);
+            } else if (sending) {
                 sending = false;
                 progressBox.setVisibility(View.GONE);
                 resultText.setVisibility(View.VISIBLE);
-                Ui.popIn(resultText);
-                if (done == all) {
+                if (snap.failedFiles == 0 && snap.doneFiles > 0) {
                     resultText.setTextColor(Ui.LIME);
-                    resultText.setText("وصلت كل الملفات إلى " + pairing.name
+                    resultText.setText("وصلت كل الملفات إلى "
+                            + (pairing != null ? pairing.name : "الكمبيوتر")
                             + " — هتلاقيها في مجلد Downloads\\Wasel");
                     files.clear();
                 } else {
                     resultText.setTextColor(Ui.DANGER);
-                    resultText.setText("وصل " + done + " من " + all
-                            + " ملف. اللي ما وصلش لسه في القائمة — دوس إرسال تاني وهيكمّل من حيث وقف.");
+                    resultText.setText("وصل " + snap.doneFiles + " من "
+                            + snap.totalFiles + " ملف. اللي ما وصلش لسه في "
+                            + "القائمة — دوس إرسال تاني وهيكمّل من حيث وقف.");
                     files.removeIf(f -> "done".equals(f.state));
                 }
                 refreshFilesUi();
                 refreshSendEnabled();
-            });
-        });
+            }
+        }
+    };
+
+    private void watchTransfers() {
+        transferWatch.removeCallbacks(transferTick);
+        transferWatch.post(transferTick);
     }
 
     @Override
@@ -1055,6 +1054,13 @@ public class MainActivity extends Activity {
             keepSwitch.setChecked(ConnectionService.keepConnected(this));
         }
         ConnectionService.ensureRunning(this);
+        refreshKeepUi();
+        maybeAskNotificationPermission();
+        if (ConnectionService.snapshot().active) {
+            sending = true;
+            progressBox.setVisibility(View.VISIBLE);
+            watchTransfers();
+        }
         // Returning to the app: recognize the paired computer again
         // automatically, including rediscovery if its IP changed.
         reconnectAttempts = 0;
@@ -1072,6 +1078,7 @@ public class MainActivity extends Activity {
     protected void onPause() {
         foreground = false;
         heartbeat.removeCallbacks(heartbeatTick);
+        transferWatch.removeCallbacks(transferTick);
         super.onPause();
     }
 
@@ -1279,7 +1286,9 @@ public class MainActivity extends Activity {
             // user explicitly enabled browsing.
             requestPermissions(PhoneFiles.neededPermissions(), REQ_MEDIA_PERM);
         }
+        if (checked) ConnectionService.ensureRunning(this);
         refreshBrowseUi();
+        refreshKeepUi();
         toast(checked
                 ? "تمام، الكمبيوتر المقترن يقدر يتصفح ملفاتك دلوقتي"
                 : "اتقفل تصفح الملفات، الكمبيوتر مش هيشوف ملفاتك");
@@ -1293,6 +1302,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshBrowseUi() {
+        refreshAllFilesUi();
         if (browseStatus == null) return;
         if (!browseEnabled()) {
             browseStatus.setText("التصفح مقفول. الكمبيوتر مش شايف أي ملفات على موبايلك.");
@@ -1330,18 +1340,149 @@ public class MainActivity extends Activity {
     private void onKeepToggled(boolean checked) {
         prefs().edit().putBoolean("keep_connected", checked).apply();
         if (checked) {
-            if (Build.VERSION.SDK_INT >= 33
-                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
-                            != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(
-                        new String[]{Manifest.permission.POST_NOTIFICATIONS},
-                        REQ_NOTIF_PERM);
-            }
-            ConnectionService.ensureRunning(this);
-            toast("تمام، الاتصال هيفضل شغال حتى والشاشة مقفولة");
+            if (!notificationsGranted()) requestNotificationPermission();
+            String err = ConnectionService.ensureRunning(this);
+            toast(err.isEmpty()
+                    ? "تمام، الاتصال هيفضل شغال حتى والشاشة مقفولة"
+                    : err);
         } else {
-            ConnectionService.stop(this);
-            toast("اتقفل إبقاء الاتصال — هيشتغل وانت فاتح التطبيق بس");
+            if (!ConnectionService.snapshot().active) ConnectionService.stop(this);
+            toast("اتقفل إبقاء الاتصال — هيشتغل وانت فاتح التطبيق بس، "
+                    + "والنقل اللي شغال هيكمّل لحد ما يخلص");
+        }
+        refreshKeepUi();
+    }
+
+    private boolean notificationsGranted() {
+        return Build.VERSION.SDK_INT < 33
+                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33 && !notificationsGranted()) {
+            prefs().edit().putBoolean("notif_asked", true).apply();
+            requestPermissions(
+                    new String[]{Manifest.permission.POST_NOTIFICATIONS},
+                    REQ_NOTIF_PERM);
+        }
+    }
+
+    /**
+     * The v1.5.1 silent failure: keep-connected defaults ON, so the
+     * notification permission was never requested unless the user
+     * toggled the switch. Ask once, with the reason, on app open.
+     */
+    private void maybeAskNotificationPermission() {
+        if (pairing == null || !ConnectionService.keepConnected(this)) return;
+        if (notificationsGranted() || prefs().getBoolean("notif_asked", false)) return;
+        prefs().edit().putBoolean("notif_asked", true).apply();
+        new AlertDialog.Builder(this)
+                .setTitle("عشان الاتصال ما يفصلش والشاشة مقفولة")
+                .setMessage("واصل بيحتاج إذن إشعارات عشان يعرض إشعار الاتصال "
+                        + "الثابت، وده اللي بيخلي أندرويد يسيب الاتصال والنقل "
+                        + "شغالين حتى لو قفلت الشاشة. من غيره ممكن الاتصال يقف "
+                        + "أول ما الشاشة تقفل.")
+                .setPositiveButton("السماح", (d, w) -> requestNotificationPermission())
+                .setNegativeButton("مش دلوقتي", null)
+                .show();
+    }
+
+    private boolean batteryExempt() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        return pm == null || pm.isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    private void requestBatteryExemption() {
+        try {
+            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Exception ignored) {
+                toast("افتح إعدادات البطارية واسمح لواصل بالعمل بدون قيود");
+            }
+        }
+    }
+
+    /** Honest background-connection status: running or exactly why not. */
+    private void refreshKeepUi() {
+        if (keepStatus == null) return;
+        boolean keep = ConnectionService.keepConnected(this);
+        boolean running = ConnectionService.isRunning;
+        if (!keep) {
+            keepStatus.setText("الاتصال في الخلفية: مقفول — فعّل «إبقاء الاتصال» "
+                    + "عشان يفضل شغال والشاشة مقفولة");
+            keepStatus.setTextColor(Ui.AMBER);
+        } else if (running) {
+            keepStatus.setText("الاتصال في الخلفية: شغال ✅ — هيفضل متصل "
+                    + "وينقل حتى والشاشة مقفولة");
+            keepStatus.setTextColor(Ui.LIME);
+        } else {
+            String why = ConnectionService.lastStartError;
+            keepStatus.setText("الاتصال في الخلفية: مش شغال"
+                    + (why == null || why.isEmpty() ? "" : " — " + why));
+            keepStatus.setTextColor(Ui.DANGER);
+        }
+        if (notifButton != null) {
+            notifButton.setVisibility(keep && !notificationsGranted()
+                    ? View.VISIBLE : View.GONE);
+        }
+        if (batteryButton != null) {
+            batteryButton.setVisibility(keep && !batteryExempt()
+                    ? View.VISIBLE : View.GONE);
+        }
+        refreshAllFilesUi();
+    }
+
+    private void requestAllFilesAccess() {
+        if (PhoneFiles.hasAllFilesAccess(this)) {
+            toast("كل مجلدات التلفون ظاهرة للكمبيوتر المقترن بالفعل");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("إظهار كل مجلدات التلفون")
+                .setMessage("عشان الكمبيوتر يشوف كل فولدرات التلفون وكل حاجة "
+                        + "(Download وDCIM وPictures وWhatsApp وغيرها)، أندرويد "
+                        + "بيطلب سماح «الوصول لكل الملفات». ده بيظهر للكمبيوتر "
+                        + "المقترن بس، وبس وانت مفعّل «السماح للكمبيوتر بتصفح "
+                        + "ملفاتي»، وتقدر تلغيه في أي وقت من الإعدادات.")
+                .setPositiveButton("فتح الإعدادات والسماح", (d, w) -> {
+                    try {
+                        Intent i = new Intent(
+                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Uri.parse("package:" + getPackageName()));
+                        startActivity(i);
+                    } catch (Exception e) {
+                        try {
+                            startActivity(new Intent(
+                                    Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                        } catch (Exception ignored) {
+                            toast("افتح الإعدادات واسمح لواصل بالوصول لكل الملفات");
+                        }
+                    }
+                })
+                .setNegativeButton("اختيار مجلد بدل كده", (d, w) -> pickBrowseFolder())
+                .show();
+    }
+
+    private void refreshAllFilesUi() {
+        if (allFilesStatus == null) return;
+        if (PhoneFiles.hasAllFilesAccess(this)) {
+            allFilesStatus.setText("كل مجلدات التلفون ظاهرة ✅ — افتح «ملفات "
+                    + "الموبايل» على الكمبيوتر وادخل «كل مجلدات التلفون». "
+                    + "ملحوظة: أندرويد بيحجب مجلدات التطبيقات الخاصة "
+                    + "(Android/data وobb) حتى مع السماح ده.");
+            allFilesStatus.setTextColor(Ui.LIME);
+            if (allFilesButton != null) allFilesButton.setText("كل مجلدات التلفون مفعّلة ✅");
+        } else {
+            allFilesStatus.setText("لسه مش كل المجلدات ظاهرة. دوس «إظهار كل "
+                    + "مجلدات التلفون» واسمح بالوصول لكل الملفات، أو اختار "
+                    + "مجلد التخزين الرئيسي من «اختيار مجلد إضافي».");
+            allFilesStatus.setTextColor(Ui.AMBER);
+            if (allFilesButton != null) allFilesButton.setText("إظهار كل مجلدات التلفون");
         }
     }
 

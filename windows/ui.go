@@ -132,6 +132,11 @@ const dashboardHTML = `<!doctype html>
   .phone-card .thumb{width:100%;aspect-ratio:4/3;object-fit:cover;display:block;background:#111e36}
   .phone-card .ph{width:100%;aspect-ratio:4/3;display:grid;place-items:center;
     font-size:40px;background:#111e36}
+  .thumbwrap{position:relative;background:#111e36}
+  .thumbwrap .ph{position:absolute;inset:0}
+  .thumbwrap .thumb{position:relative;opacity:0;transition:opacity .25s}
+  .thumbwrap .thumb.ok{opacity:1}
+  .thumbwrap .ph small{font-size:12px;color:var(--muted);display:block;text-align:center}
   .phone-card .cap{padding:9px 11px}
   .phone-card .nm{font-weight:700;font-size:13.5px;overflow-wrap:anywhere;
     display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
@@ -304,19 +309,28 @@ async function tick(){
   try{
     const s=await (await fetch('/v1/status')).json();
     $('ver').textContent='v'+s.version;
-    const fresh=!!s.phoneConnected;
+    const pstate=s.phoneState||(s.phoneConnected?'connected':'disconnected');
+    const fresh=pstate==='connected';
     $('liveDot').className='dotlive'+(fresh?' on':'');
     $('liveDot').parentElement.classList.toggle('live-on',fresh);
-    if(window._wasFresh!==fresh){
-      window._wasFresh=fresh;
+    if(window._wasState!==pstate){
+      const prev=window._wasState;
+      window._wasState=pstate;
       const banner=$('connBanner');
       banner.className='conn-banner show'+(fresh?' on':'');
       $('connBannerText').textContent=fresh
         ?('الموبايل متصل الآن'+(s.lastPhone?' ('+s.lastPhone+')':'')+' — اتصال مشفّر وجاهز لاستقبال الملفات')
-        :(s.lastPhone?'الموبايل غير متصل دلوقتي — أول ما يرجع على نفس الشبكة هيتصل لوحده'
-                     :'بانتظار اتصال الموبايل — امسح رمز QR من التطبيق مرة واحدة');
+        :pstate==='waking'
+          ?'التلفون نايم أو بيصحى (الشاشة مقفولة) — الاتصال بيرجع لوحده، دوس «تحديث» لو عايز تسرّعه'
+          :(s.lastPhone?'الموبايل غير متصل دلوقتي — أول ما يرجع على نفس الشبكة هيتصل لوحده'
+                       :'بانتظار اتصال الموبايل — امسح رمز QR من التطبيق مرة واحدة');
+      // Automatic recovery: phone came back -> reload list + thumbs.
+      if(fresh&&(prev==='waking'||prev==='disconnected')&&phoneAttempted&&!phoneBusy){
+        loadPhone(phonePath,true);
+      }
     }
     $('liveText').textContent=fresh?('متصل بالموبايل: '+(s.lastPhone||'الموبايل')+' — اتصال مشفّر وجاهز للنقل')
+      :pstate==='waking'?('التلفون نايم/بيصحى ('+(s.lastPhone||'الموبايل')+'، آخر رد '+ago(Math.max(0,s.now-s.lastSeen))+') — هيرجع لوحده حتى والشاشة مقفولة')
       :(s.lastPhone?('الموبايل مش متصل دلوقتي ('+s.lastPhone+'، آخر اتصال '+ago(Math.max(0,s.now-s.lastSeen))+') — هيتصل لوحده أول ما يرجع على نفس الشبكة'):'بانتظار الموبايل — امسح QR مرة واحدة وهيتصل لوحده بعد كده');
     renderUpdate(s.update);
     $('meta').innerHTML='الكمبيوتر: <b>'+esc(s.pcName)+'</b><br>عناوين الشبكة: <b>'+s.hosts.join(' ، ')+'</b><br>بصمة التشفير: <b>'+esc((s.fingerprint||'').slice(0,16))+'…</b><br>مجلد الاستقبال: <b>'+esc(s.folder)+'</b>';
@@ -333,11 +347,11 @@ async function tick(){
     ).join(''):'<div class="empty">المجلد فاضي لحد دلوقتي.</div>';
   }catch(e){}
 }
-let phonePath='root',phoneEntries=[],phoneLoaded=false,phoneBusy=false;
+let phonePath='root',phoneEntries=[],phoneLoaded=false,phoneBusy=false,phoneAttempted=false,phonePendingRefresh=false;
 let phoneTotal=0,phoneQuery='',phoneSearchTimer=null;
 const phoneSel=new Map();
 const kindIcon={folder:'📁',image:'🖼️',video:'🎬',audio:'🎵',doc:'📄',file:'📦'};
-const crumbNames={'root':'ملفات الموبايل','media:images':'الصور','media:video':'الفيديو','media:audio':'الصوت','media:downloads':'التنزيلات','media:docs':'المستندات'};
+const crumbNames={'root':'ملفات الموبايل','fs:':'كل مجلدات التلفون','media:images':'الصور','media:video':'الفيديو','media:audio':'الصوت','media:downloads':'التنزيلات','media:docs':'المستندات'};
 let phoneStack=[];
 const PAGE=120;
 function renderCrumbs(){
@@ -357,7 +371,9 @@ async function fetchPhonePage(offset,refresh){
   return await (await fetch('/v1/phone/list',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json();
 }
 async function loadPhone(path,refresh){
-  if(phoneBusy)return;phoneBusy=true;
+  phoneAttempted=true;
+  if(phoneBusy){phonePendingRefresh=true;return}
+  phoneBusy=true;
   phonePath=path;
   $('phoneState').textContent='بنجيب ملفات الموبايل…';
   phoneSkeleton();
@@ -376,6 +392,7 @@ async function loadPhone(path,refresh){
     }
   }catch(e){$('phoneState').textContent='تعذر الاتصال بالموبايل. جرّب «تحديث» فوق.'}
   phoneBusy=false;renderCrumbs();renderPhoneList();updateDownloadBtn();
+  if(phonePendingRefresh){phonePendingRefresh=false;loadPhone(phonePath,true)}
 }
 async function loadMorePhone(){
   if(phoneBusy||phoneEntries.length>=phoneTotal)return;
@@ -419,12 +436,34 @@ function observeThumbs(){
     es.forEach(en=>{
       if(en.isIntersecting){
         const img=en.target;
-        if(img.dataset.src){img.src=img.dataset.src;delete img.dataset.src}
+        if(img.dataset.src){img.src=img.dataset.src}
         thumbObserver.unobserve(img);
       }
     });
-  },{root:$('phoneList'),rootMargin:'300px'});
+  },{root:null,rootMargin:'400px'});
   document.querySelectorAll('img[data-src]').forEach(i=>thumbObserver.observe(i));
+}
+function thumbOk(img){img.classList.add('ok');img.dataset.failed=''}
+function thumbError(img){
+  // Screen-off/slow phone: never leave a permanently blank tile.
+  // Retry with cache-busting, then keep a labeled placeholder that
+  // the refresh button re-requests.
+  const tries=+(img.dataset.tries||0);
+  if(tries<3){
+    img.dataset.tries=tries+1;
+    setTimeout(()=>{img.src=img.dataset.src+'&r='+(tries+1)+'&t='+Date.now()},
+      1500*(tries+1));
+  }else{
+    img.dataset.failed='1';
+    const ph=img.parentElement.querySelector('.ph');
+    if(ph)ph.innerHTML='🖼️<small>الصورة لسه ما وصلتش — دوس تحديث</small>';
+  }
+}
+function retryFailedThumbs(){
+  document.querySelectorAll('img.thumb[data-failed="1"]').forEach(img=>{
+    img.dataset.tries=0;img.dataset.failed='';
+    img.src=img.dataset.src+'&r=refresh&t='+Date.now();
+  });
 }
 function renderPhoneList(){
   const list=phoneEntries;
@@ -438,7 +477,7 @@ function renderPhoneList(){
       const src='/v1/phone/thumb?id='+encodeURIComponent(e.id)+'&at='+e.at;
       return '<div class="phone-card'+(phoneSel.has(e.id)?' sel':'')+'" data-card="'+esc(e.id)+'">'+check
         +'<button style="border:0;background:none;padding:0;width:100%;min-height:0" onclick="openLightbox(this.dataset.id,this.dataset.name,+this.dataset.size,'+e.at+')" data-id="'+esc(e.id)+'" data-name="'+esc(e.name)+'" data-size="'+e.size+'" aria-label="معاينة '+esc(e.name)+'">'
-        +'<img class="thumb" data-src="'+src+'" alt="'+esc(e.name)+'" loading="lazy" onerror="this.outerHTML=\'<div class=ph>'+(kindIcon[e.kind]||kindIcon.file)+'</div>\'">'
+        +'<span class="thumbwrap"><span class="ph">'+(kindIcon[e.kind]||kindIcon.file)+'<small>بنحمّل الصورة…</small></span><img class="thumb" data-src="'+src+'" alt="'+esc(e.name)+'" loading="lazy" onload="thumbOk(this)" onerror="thumbError(this)"></span>'
         +'<div class="cap"><div class="nm">'+esc(e.name)+'</div><div class="mt">'+meta+'</div></div></button></div>';
     }
     const nameBtn=e.isDir
@@ -452,7 +491,9 @@ function renderPhoneList(){
 let lightItem=null;
 function openLightbox(id,name,size,at){
   lightItem={id:id,name:name,size:size};
-  $('lightImg').src='/v1/phone/thumb?v=preview&id='+encodeURIComponent(id)+'&at='+at;
+  const li=$('lightImg');li.dataset.tries=0;
+  li.onerror=()=>{const t=+(li.dataset.tries||0);if(t<3){li.dataset.tries=t+1;setTimeout(()=>{li.src='/v1/phone/thumb?v=preview&id='+encodeURIComponent(id)+'&at='+at+'&r='+(t+1)+'&t='+Date.now()},1500*(t+1))}};
+  li.src='/v1/phone/thumb?v=preview&id='+encodeURIComponent(id)+'&at='+at;
   $('lightCap').textContent=name+' · '+fmt(size);
   $('lightbox').classList.add('show');
   $('lightDownload').onclick=async()=>{if(!lightItem)return;phoneSel.set(lightItem.id,lightItem);closeLightbox();await downloadSelected()};
@@ -476,9 +517,10 @@ async function downloadSelected(){
 async function refreshAll(){
   const b=$('refreshBtn');
   b.disabled=true;const old=b.textContent;b.textContent='⟳ بنحدّث…';
-  window._wasFresh=undefined;
+  window._wasState=undefined;
   await tick();
-  if(phoneLoaded)await loadPhone(phonePath,true);
+  retryFailedThumbs();
+  if(phoneAttempted)await loadPhone(phonePath,true);
   b.disabled=false;b.textContent=old;
 }
 document.addEventListener('keydown',e=>{
