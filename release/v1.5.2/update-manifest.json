@@ -1,0 +1,17 @@
+{
+  "app": "wasel",
+  "version": "1.5.2",
+  "versionCode": 13,
+  "notes": "واصل 1.5.2: النقل بيكمّل حتى والشاشة مقفولة، حالة الاتصال في الخلفية واضحة مع إذن إشعارات وبطارية بدون قيود، وكل مجلدات التلفون ظاهرة من الكمبيوتر بموافقتك، والصور المصغّرة بتتعاد محاولتها لو التلفون نايم.",
+  "publishedAt": "2026-12-28T17:47:13Z",
+  "windows": {
+    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.5.2/Wasel-Windows.exe",
+    "sha256": "6533e9d142c27a3c652cd4abf6fa4e6e36cbad15ec2c70f75aa214362e871b28",
+    "size": 7399936
+  },
+  "android": {
+    "url": "https://github.com/ydndnj5-beep/wasel/releases/download/v1.5.2/Wasel-Android.apk",
+    "sha256": "b9287d9a9b7c2591c0a868cc993982c5e3fc071eea46216c7ac9173b4abb811e",
+    "size": 419029
+  }
+}
